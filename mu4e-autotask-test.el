@@ -1718,6 +1718,56 @@ invalid, so the flow must error rather than compose a broken reply."
        :type 'user-error)
       (should-not mu4e-autotask-test--prompted))))
 
+(defun mu4e-autotask-test--alarm-msg (begin endings)
+  "Return a repeating-alarm request with BEGIN and component ENDINGS."
+  (mu4e-autotask-test--raw-invite-msg
+   (concat
+    (mu4e-autotask-test--invite-headers "REQUEST")
+    (string-replace
+     "END:VEVENT"
+     (concat
+      begin
+      "\nACTION:DISPLAY\nDESCRIPTION:Reminder\n"
+      "TRIGGER:-PT15M\nREPEAT:2\nDURATION:PT5M\n"
+      endings)
+     (mu4e-autotask-test--invite-ics "REQUEST")))))
+
+(ert-deftest mu4e-autotask-test-icalendar-repeating-alarm ()
+  "An alarm's repeat interval must not become the event duration in a reply."
+  (pcase-dolist (`(,begin ,end)
+                 '(("BEGIN:VALARM" "END:VALARM")
+                   ("BEGIN:VAL\n ARM" "END:VALARM")
+                   ("BEGIN:VALARM" "END:VAL\n ARM")
+                   ("BEGIN:valarm" "END:VALARM")
+                   ("BEGIN:VALARM" "END:valarm")))
+    (mu4e-autotask-test--with-rsvp
+      (cl-letf (((default-value 'case-fold-search) nil)
+                ((symbol-function 'mu4e-compose-reply-to)
+                 (lambda (to)
+                   (mu4e-autotask-test--reply-to to)
+                   (setq-local case-fold-search t))))
+        (mu4e-autotask-test--accept-recording-content
+         (mu4e-autotask-test--alarm-msg begin (concat end "\nEND:VEVENT"))))
+      (let ((reply (mu4e-autotask-test--unfolded-reply)))
+        (should (string-match-p "^DTEND:20260611T153000Z$" reply))
+        (should-not (string-match-p "^DURATION[;:]" reply))))))
+
+(ert-deftest mu4e-autotask-test-icalendar-unterminated-alarm ()
+  "Do not search past END:VEVENT for a missing alarm delimiter."
+  (skip-unless (not (featurep 'icalendar-parser)))
+  (mu4e-autotask-test--with-rsvp
+    (let ((msg
+           (mu4e-autotask-test--alarm-msg
+            "BEGIN:VALARM" "END:VEVENT\nEND:VALARM")))
+      (should
+       (equal
+        (should-error
+         (mu4e-autotask-test--accept-recording-content msg)
+         :type 'user-error)
+        '(user-error "Unterminated VALARM in calendar invitation")))
+      (should-not mu4e-autotask-test--sent)
+      (mu4e-autotask-test--should-leave-no-rsvp-buffers))))
+
 (ert-deftest mu4e-autotask-test-icalendar-accept-sends-reply-to-organizer ()
   "Accepting an invitation composes an iTIP REPLY to the organizer and sends."
   (mu4e-autotask-test--with-rsvp

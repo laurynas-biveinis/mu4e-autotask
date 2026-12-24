@@ -1358,6 +1358,28 @@ mu4e's personal and alternative addresses."
           (mu4e-autotask--icalendar-draft-from))
       from)))
 
+(defun mu4e-autotask--icalendar-prepare-legacy-reply ()
+  "Remove alarms from the decoded copy before Gnus builds the reply.
+On Emacs 29 and 30, Gnus copies DURATION even inside a VALARM."
+  ;; Omit the obsolete call on 31.  Older bytecode must also work
+  ;; when loaded after an Emacs upgrade.
+  (unless (or (eval-when-compile
+                (fboundp 'icalendar-parse))
+              (fboundp 'icalendar-parse))
+    ;; Gnus reuses the unfolding buffer, so it cannot be its own input.
+    (let ((unfolded (icalendar--get-unfolded-buffer (current-buffer)))
+          (case-fold-search t))
+      (erase-buffer)
+      (insert-buffer-substring unfolded)
+      (goto-char (point-min))
+      (while (re-search-forward "^BEGIN:VALARM$" nil t)
+        (let ((begin (match-beginning 0)))
+          (unless (and (re-search-forward "^END:\\(VALARM\\|VEVENT\\)$" nil t)
+                       (equal (upcase (match-string 1)) "VALARM"))
+            (user-error "Unterminated VALARM in calendar invitation"))
+          (forward-line 1)
+          (delete-region begin (point)))))))
+
 (defun mu4e-autotask--icalendar-build-reply (handle event status from)
   "Return the iTIP STATUS reply text to the invitation EVENT, or nil.
 HANDLE is the text/calendar MIME handle EVENT was parsed from.  FROM is the
@@ -1384,7 +1406,7 @@ supply an empty one in the decoded copy of HANDLE and strip it from the reply."
             user-full-name
           (cdr from))))
     (gnus-icalendar-with-decoded-handle
-     handle
+     handle (mu4e-autotask--icalendar-prepare-legacy-reply)
      (when summary-missing
        (goto-char (point-min))
        (let ((case-fold-search t))
