@@ -105,11 +105,12 @@ after the invitation's =SUMMARY=, falling back to the message subject, or to
 =(no title)= if both are blank.  Declined invitations never create events.  If
 the function returns a target, an error is signaled and the RSVP is not sent
 when accepting, also tentatively, an invitation to a recurring event, which
-org-gcal cannot create, or one whose title, location or description holds text
-that this helper refuses as unsafe, and when org-gcal is missing or fails to
-load.  Declining such invitations still sends the RSVP.  Any other refusal from
-the helper, such as for a malformed target or an Org capture into the file in
-progress, is shown as a warning after the RSVP has been sent.
+org-gcal cannot create, one whose time zone Emacs cannot read, one that ends
+before it starts, or one whose title, location or description holds text that
+this helper refuses as unsafe, and when org-gcal is missing or fails to load.
+These refusals do not apply to declining.  Any other refusal from the helper,
+such as for a malformed target or an Org capture into the file in progress, is
+shown as a warning after the RSVP has been sent.
 
 #+begin_src emacs-lisp
 (setq mu4e-autotask-icalendar-event-target-function

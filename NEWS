@@ -24,6 +24,15 @@ mu4e-autotask NEWS -- history of user-visible changes
     answer only one of several events in it or would lack your answer.
     Before, such an RSVP was sent.
 
+*** Invitations with unusable times are refused
+    Answering an invitation now signals an error before the prompt
+    if its dates or times cannot be read reliably.  Accepting an
+    event whose time zone Emacs cannot read or that ends before it
+    starts, also tentatively, now signals an error and sends no RSVP
+    if `mu4e-autotask-icalendar-event-target-function' returns a
+    target.  Before, an event in such a time zone was recorded at a
+    wrong time.
+
 *** `mu4e-autotask-when-body-matches' refuses messages with unsupported parts
     When the pattern does not match the message as stored, a message
     with a part this package does not support, such as an encrypted
@@ -65,6 +74,11 @@ mu4e-autotask NEWS -- history of user-visible changes
 *** RSVPs reach the organizer with a nil default `case-fold-search'
     On Emacs 29 and 30, an RSVP was then addressed to
     "mailto:ADDRESS" if the invitation had "mailto:" in lowercase.
+
+*** RSVPs work for all-day invitations and invitations without DTEND
+    On Emacs 31, answering either kind of invitation failed before
+    the RSVP prompt.  Invitations without DTEND could also fail on
+    Emacs 29 or be recorded as ending when you answered on Emacs 30.
 
 *** Repeating alarms no longer add a duration to RSVP replies
     On Emacs 29 and 30, Gnus could copy an alarm's repeat interval

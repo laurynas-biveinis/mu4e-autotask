@@ -118,16 +118,18 @@ for accept / tentative / decline, compose the iTIP reply to the meeting
 organizer, and confirm before sending.  An invitation whose message file
 `mu4e-autotask-msg-content' would refuse as unsupported, such as one with an
 encrypted or opaque-signed S/MIME part, is refused before the prompt without
-being decrypted.  The handler switches to the reply's mu4e context, asking for
-one before the prompt if `mu4e-compose-context-policy' says to.  Hooks run while
-the reply is composed see `mu4e-contexts' as nil; `mu4e-context-current' still
-returns the reply's context in them.  The reply answers as the address it is
-sent From; when the invitation lists you only under other of your addresses, the
-handler asks about each whether to send it From that address rather than as a
-new attendee.  No RSVP is sent if the invitation's organizer, the event or
-occurrence it is for or whether it lists you cannot be read, if Gnus would leave
-your answer out of it, or if it would answer only one of several events in the
-invitation."
+being decrypted.  So is one whose start or end is unreadable, whose DURATION is
+not positive or is overlong, which gives the start or end of the event twice,
+which mixes dates with times, or which has a TZID on a date or UTC time.  The
+handler switches to the reply's mu4e context, asking for one before the prompt
+if `mu4e-compose-context-policy' says to.  Hooks run while the reply is composed
+see `mu4e-contexts' as nil; `mu4e-context-current' still returns the reply's
+context in them.  The reply answers as the address it is sent From; when the
+invitation lists you only under other of your addresses, the handler asks about
+each whether to send it From that address rather than as a new attendee.  No
+RSVP is sent if the invitation's organizer, the event or occurrence it is for or
+whether it lists you cannot be read, if Gnus would leave your answer out of it,
+or if it would answer only one of several events in the invitation."
   :type 'boolean
   :group 'mu4e-autotask)
 
@@ -142,13 +144,16 @@ Recording goes through `mu4e-autotask-create-org-gcal-event', which see, and
 requires org-gcal, which is loaded on first use and is not a declared package
 dependency.  If the function returns a target, an error is signaled and the RSVP
 is not sent when accepting, also tentatively, an invitation to a recurring
-event, which org-gcal cannot create, or one whose title, location or description
-holds text that `mu4e-autotask-create-org-gcal-event' refuses as unsafe, and
-when org-gcal is missing or fails to load.  A nil return lets the RSVP go out in
-all these cases.  Any other refusal from `mu4e-autotask-create-org-gcal-event',
-such as for a malformed target or an Org capture into the file in progress, is
-shown as a warning after the RSVP has been sent.  Declined invitations never
-create events, and the function is not called for them.
+event, which org-gcal cannot create, one whose time zone Emacs cannot read, one
+that ends before it starts, or one whose title, location or description holds
+text that `mu4e-autotask-create-org-gcal-event' refuses as unsafe, and when
+org-gcal is missing or fails to load.  A nil return lifts these refusals.  An
+event with neither DTEND nor DURATION is recorded as lasting one day if it is
+all-day or starts at local midnight, and as ending when it starts otherwise.
+Any other refusal from `mu4e-autotask-create-org-gcal-event', such as for a
+malformed target or an Org capture into the file in progress, is shown as a
+warning after the RSVP has been sent.  Declined invitations never create events,
+and the function is not called for them.
 
 For example:
 
@@ -1354,6 +1359,13 @@ or missing, as the parsers would then take other lines for the component."
           (user-error "Malformed %s in calendar invitation" name))
         begin))))
 
+(defmacro mu4e-autotask--icalendar-ast-p ()
+  "Whether Gnus reads invitations with the Emacs 31 iCalendar parser."
+  ;; Expand to t on Emacs 31, to compile no call to the older parser, which it
+  ;; declares obsolete.  Bytecode from an older Emacs must still choose at run
+  ;; time, as it may be loaded after an Emacs upgrade.
+  (or (fboundp 'icalendar-parse) '(fboundp 'icalendar-parse)))
+
 (defun mu4e-autotask--icalendar-text (handle)
   "Return the unfolded text of HANDLE's invitation without nested components.
 These are alarms and those of RFC 9073, whose properties are not the event's."
@@ -1364,7 +1376,7 @@ These are alarms and those of RFC 9073, whose properties are not the event's."
          ;; it parses the event without the pre-unfolding one if no line is
          ;; folded.  Older versions do not run them and may lack the functions
          ;; that an init file shared with Emacs 31 puts there.
-         (run-hooks-p (fboundp 'icalendar-parse)))
+         (run-hooks-p (mu4e-autotask--icalendar-ast-p)))
      (when run-hooks-p
        (run-hooks 'icalendar-pre-unfolding-hook))
      (let ((text
@@ -1650,17 +1662,298 @@ and quotes."
                     (string-replace "\"" "" line)))
         (user-error "Cannot read which occurrence the invitation is for")))))
 
+(declare-function icalendar-ast-node-adopt-children "icalendar-ast")
+(declare-function icalendar-ast-node-children-of "icalendar-ast")
+(declare-function icalendar-ast-node-first-child-of "icalendar-ast")
+(declare-function icalendar-ast-node-set-value "icalendar-ast")
+(declare-function icalendar-ast-node-value "icalendar-ast")
+(declare-function icalendar-make-ast-node "icalendar-ast")
+(declare-function icalendar-make-value-node-of "icalendar-ast")
+(declare-function icalendar-component-dtend "icalendar-utils")
+(declare-function icalendar-component-dtstart "icalendar-utils")
+(declare-function icalendar-date-time-variant "icalendar-utils")
+(declare-function icalendar-date/time-add-duration "icalendar-utils")
+(declare-function icalendar-date-to-date-time "icalendar-utils")
+(declare-function icalendar-property-tzid "icalendar-utils")
+(declare-function icalendar-recur-tz-for "icalendar-recur")
+(declare-function icalendar-parse "icalendar-parser")
+
+(defun mu4e-autotask--icalendar-parse ()
+  "Return the calendar in the current buffer as Gnus's parser reads it.
+Return nil or signal an error if it cannot."
+  (if (mu4e-autotask--icalendar-ast-p)
+      (icalendar-parse)
+    (with-current-buffer (icalendar--get-unfolded-buffer (current-buffer))
+      (goto-char (point-min))
+      (icalendar--read-element nil nil))))
+
+(defun mu4e-autotask--icalendar-zoned-p (line)
+  "Return non-nil if the iCalendar property LINE has a time zone."
+  (let ((case-fold-search t))
+    (string-match-p (mu4e-autotask--icalendar-parameter-regexp "TZID") line)))
+
+(defun mu4e-autotask--icalendar-zone-dropped-p (handle)
+  "Return non-nil if the parser drops the time zone of the event in HANDLE.
+It keeps the time, which is then taken for a local one.  All versions do so for
+a zone without a matching VTIMEZONE and for blanks around the parameter name,
+Emacs 31 also for a quoted zone and before the first onset in a VTIMEZONE, and
+Emacs 29 and 30 also for a parameter name in lowercase and a VTIMEZONE that they
+cannot convert."
+  (when-let* ((zoned
+               (seq-filter
+                (lambda (name)
+                  (seq-some
+                   #'mu4e-autotask--icalendar-zoned-p
+                   (mu4e-autotask--icalendar-event-lines handle name)))
+                '("DTSTART" "DTEND"))))
+    (gnus-icalendar-with-decoded-handle
+     handle
+     (let* ((case-fold-search t)
+            (cal (mu4e-autotask--icalendar-parse))
+            (zone-of
+             (if (mu4e-autotask--icalendar-ast-p)
+                 (let ((event
+                        (icalendar-ast-node-first-child-of
+                         'icalendar-vevent cal)))
+                   (lambda (name)
+                     (decoded-time-zone
+                      (if (equal name "DTSTART")
+                          (icalendar-component-dtstart event)
+                        (icalendar-component-dtend event)))))
+               (let ((event (car (icalendar--all-events cal)))
+                     (zones (icalendar--convert-all-timezones cal)))
+                 (lambda (name)
+                   (icalendar--find-time-zone
+                    (icalendar--get-event-property-attributes
+                     event (intern name))
+                    zones))))))
+       (not (seq-every-p zone-of zoned))))))
+
+(defun mu4e-autotask--icalendar-refuse-time (verb)
+  "Signal a `user-error' for an event with an unusable start or end.
+VERB is \"starts\" or \"ends\"."
+  (user-error "Cannot read when the calendar event %s" verb))
+
+(defun mu4e-autotask--icalendar-derive-end (start duration datep zone)
+  "Return the decoded end of an event without DTEND, for the Emacs 31 parser.
+START is its decoded start, a midnight if DATEP says that DTSTART is a date.
+DURATION is the parsed DURATION, a number of weeks or a decoded time, or nil.
+ZONE is the VTIMEZONE node of START, or nil."
+  (let ((end
+         (icalendar-date/time-add-duration
+          start
+          (or duration
+              (make-decoded-time
+               :day
+               (if datep
+                   1
+                 0)))
+          zone)))
+    (if zone
+        end
+      ;; Without a VTIMEZONE it clears the zone, also that of a UTC time.
+      (icalendar-date-time-variant end :zone (decoded-time-zone start)))))
+
+(defun mu4e-autotask--icalendar-set-time (event type time)
+  "Set the property TYPE of EVENT, an Emacs 31 syntax node, to decoded TIME."
+  (let ((node (icalendar-ast-node-first-child-of type event)))
+    (unless node
+      (setq node (icalendar-make-ast-node type nil))
+      (icalendar-ast-node-adopt-children event node))
+    (icalendar-ast-node-set-value
+     node (icalendar-make-value-node-of 'icalendar-date-time time))))
+
+(defun mu4e-autotask--icalendar-complete-ast (cal end-given)
+  "Give the first event of CAL, an Emacs 31 syntax tree, both its times.
+Gnus needs a date-time for each, so turn a date into its midnight.  END-GIVEN
+says whether the event has a DTEND or DURATION, which the parser drops if it
+cannot read it.  Return CAL, or nil if it has no event with a DTSTART."
+  (when-let* ((event (icalendar-ast-node-first-child-of 'icalendar-vevent cal))
+              (dtstart (icalendar-component-dtstart event)))
+    (let* ((datep (length= dtstart 3))
+           (start
+            (if datep
+                (icalendar-date-to-date-time dtstart)
+              dtstart))
+           (dtend (icalendar-component-dtend event))
+           (duration
+            (icalendar-ast-node-first-child-of 'icalendar-duration event)))
+      (when (and end-given (not dtend) (not duration))
+        (mu4e-autotask--icalendar-refuse-time "ends"))
+      (mu4e-autotask--icalendar-set-time
+       event 'icalendar-dtend
+       (cond
+        ((not dtend)
+         (mu4e-autotask--icalendar-derive-end
+          start
+          (and duration
+               (icalendar-ast-node-value (icalendar-ast-node-value duration)))
+          datep
+          (icalendar-recur-tz-for
+           (icalendar-property-tzid
+            (icalendar-ast-node-first-child-of 'icalendar-dtstart event))
+           (icalendar-ast-node-children-of 'icalendar-vtimezone cal))))
+        ((length= dtend 3)
+         (icalendar-date-to-date-time dtend))
+        (t
+         dtend)))
+      (mu4e-autotask--icalendar-set-time event 'icalendar-dtstart start)
+      cal)))
+
+(defun mu4e-autotask--icalendar-complete-legacy (cal start-line end-line)
+  "Give the first event of CAL, as Emacs 29 and 30 read it, a DTEND.
+START-LINE is its DTSTART property line, and END-LINE its DTEND or DURATION one
+or nil.  These versions overlook a property whose name is not in uppercase, and
+after an empty or malformed parameter take the value from a later line.  Return
+CAL, or nil if it has no event with a DTSTART."
+  (unless (mu4e-autotask--icalendar-ast-p)
+    (when-let* ((event (car (icalendar--all-events cal)))
+                (start (icalendar--get-event-property event 'DTSTART)))
+      (cl-flet
+       ((read-p
+         (value line) (equal value (and line (string-trim-left line ".*:")))))
+       (unless (read-p start start-line)
+         (mu4e-autotask--icalendar-refuse-time "starts"))
+       (unless (read-p
+                (or (icalendar--get-event-property event 'DTEND)
+                    (icalendar--get-event-property event 'DURATION))
+                end-line)
+         (mu4e-autotask--icalendar-refuse-time "ends")))
+      (unless (icalendar--get-event-property event 'DTEND)
+        (let* ((property (icalendar--get-event-property event 'DURATION))
+               (duration
+                (and property
+                     ;; The decoder does not take the sign.
+                     (icalendar--decode-isoduration
+                      (string-replace "+" "" property))))
+               (days
+                (cond
+                 (duration
+                  (decoded-time-day duration))
+                 ((length= start 8)
+                  1)
+                 (t
+                  0)))
+               (zone
+                (icalendar--find-time-zone
+                 (icalendar--get-event-property-attributes event 'DTSTART)
+                 (icalendar--convert-all-timezones cal)))
+               (moved (icalendar--decode-isodatetime start days zone))
+               (end
+                (time-add
+                 (encode-time moved)
+                 (if duration
+                     (decoded-time-period (take 3 duration))
+                   0))))
+          (push (list 'DTEND nil (format-time-string "%Y%m%dT%H%M%SZ" end t))
+                (caddr event))))
+      cal)))
+
+(defconst mu4e-autotask--icalendar-duration-regexp
+  (rx
+   string-start "DURATION" (* nonl) ":" (opt "+")
+   (group
+    "P"
+    ;; Emacs 31 adds a duration day by day, so a huge one would hang it.
+    (or (seq (** 1 5 digit) (any "DW"))
+        (seq
+         (opt (** 1 5 digit) "D") "T"
+         (or (seq
+              (** 1 7 digit)
+              "H"
+              (opt (** 1 8 digit) "M")
+              (opt (** 1 8 digit) "S"))
+             (seq (** 1 8 digit) "M" (opt (** 1 8 digit) "S"))
+             (seq (** 1 8 digit) "S")))))
+   string-end)
+  "Regexp matching an unfolded DURATION line, neither negative nor overlong.
+Group 1 is the duration without its sign.")
+
+(defun mu4e-autotask--icalendar-date-p (line)
+  "Return non-nil if the iCalendar property LINE has or is marked as a date."
+  (let ((case-fold-search t))
+    (string-match-p
+     (concat
+      (mu4e-autotask--icalendar-parameter-regexp "VALUE")
+      "[[:blank:]]*DATE[[:blank:]]*[;:]\\|:[0-9]\\{8\\}\\'")
+     line)))
+
+(defun mu4e-autotask--icalendar-check-date (line)
+  "Signal a `user-error' if the date or time in property LINE is contradictory."
+  (let ((case-fold-search t))
+    (when (string-match
+           (rx
+            ":" (= 8 digit) (group (opt "T" (= 6 digit) (opt "Z"))) string-end)
+           line)
+      (let ((time (upcase (match-string 1 line)))
+            (datep (mu4e-autotask--icalendar-date-p line)))
+        ;; RFC 5545 section 3.2.19 forbids this, and Gnus would move the date or
+        ;; time on some Emacs versions.
+        (when (and (or datep (string-suffix-p "Z" time))
+                   (mu4e-autotask--icalendar-zoned-p line))
+          (user-error "Calendar event has a time zone on a date or UTC time"))
+        ;; Emacs 31 ignores the time, which does no harm at midnight.
+        (when (and datep (not (member time '("" "T000000"))))
+          (user-error "Calendar event has a time marked as a date"))))))
+
+(defun mu4e-autotask--icalendar-usable-end-p (start end)
+  "Return non-nil if the property line END can end an event with line START.
+END is a DTEND or DURATION.  START is nil if the event has no DTSTART."
+  (let ((case-fold-search t)
+        (datep (and start (mu4e-autotask--icalendar-date-p start))))
+    (if (string-prefix-p "DURATION" end t)
+        (when (string-match mu4e-autotask--icalendar-duration-regexp end)
+          (let ((duration (match-string 1 end)))
+            (and (string-match-p "[1-9]" duration)
+                 (not (and datep (string-match-p "T.*[1-9]" duration))))))
+      (and (mu4e-autotask--icalendar-time-p end)
+           (eq (null datep) (null (mu4e-autotask--icalendar-date-p end)))))))
+
+(defun mu4e-autotask--icalendar-check-times (handle)
+  "Signal a `user-error' if the first event in HANDLE has unusable times.
+Return the property line of its start and that of its end, a DTEND or DURATION,
+as (START . END), each nil if missing."
+  (mapc
+   #'mu4e-autotask--icalendar-check-date
+   (mu4e-autotask--icalendar-event-lines handle
+                                         "DTSTART"
+                                         "DTEND"
+                                         "RECURRENCE-ID"))
+  (let* ((starts (mu4e-autotask--icalendar-event-lines handle "DTSTART"))
+         (start (car starts))
+         (ends (mu4e-autotask--icalendar-event-lines handle "DTEND" "DURATION"))
+         (end (car ends)))
+    (when (or (cdr starts)
+              (and start (not (mu4e-autotask--icalendar-time-p start))))
+      (mu4e-autotask--icalendar-refuse-time "starts"))
+    (when (or (cdr ends)
+              (and end (not (mu4e-autotask--icalendar-usable-end-p start end))))
+      (mu4e-autotask--icalendar-refuse-time "ends"))
+    (cons start end)))
+
 (defun mu4e-autotask--icalendar-event (handle ids)
-  "Return the Gnus event for the invitation in HANDLE, or nil if it has none.
-IDS is as for `gnus-icalendar-event-from-buffer', but may also hold functions
-called with an attendee's address."
-  (gnus-icalendar-with-decoded-handle
-   handle
-   ;; Gnus on Emacs 29 and 30 strips "MAILTO:" by `case-fold-search'.  Bind
-   ;; it in this buffer, as binding a local value in the draft would not
-   ;; reach it.
-   (let ((case-fold-search t))
-     (gnus-icalendar-event-from-buffer (current-buffer) ids))))
+  "Return the Gnus event for the invitation in HANDLE.
+Return nil if it has no event with a DTSTART.  IDS is as for
+`gnus-icalendar-event-from-buffer', but may also hold functions called with an
+attendee's address.  That function itself signals an error or returns a wrong
+end for an all-day event or one without DTEND."
+  (pcase-let ((`(,start . ,end) (mu4e-autotask--icalendar-check-times handle)))
+    (or
+     (gnus-icalendar-with-decoded-handle
+      handle
+      ;; Gnus on Emacs 29 and 30 strips "MAILTO:" by `case-fold-search'.  Bind
+      ;; it in this buffer, as binding a local value in the draft would not
+      ;; reach it.
+      (when-let* ((case-fold-search t)
+                  (tree (mu4e-autotask--icalendar-parse))
+                  (cal
+                   (if (mu4e-autotask--icalendar-ast-p)
+                       (mu4e-autotask--icalendar-complete-ast tree end)
+                     (mu4e-autotask--icalendar-complete-legacy
+                      tree start end))))
+        (gnus-icalendar-event-from-ical cal ids)))
+     ;; The parser may drop a start that is well-formed as text.
+     (and start (mu4e-autotask--icalendar-refuse-time "starts")))))
 
 (defun mu4e-autotask--icalendar-listed (handle address)
   "Return how the invitation in HANDLE lists the user, as (LISTED . UNREAD).
@@ -1754,7 +2047,7 @@ attendee.  Instead of adding From, signal a `user-error' as
 (defun mu4e-autotask--icalendar-prepare-legacy-reply (handle)
   "Remove nested components from the current buffer, the decoded copy of HANDLE.
 On Emacs 29 and 30, Gnus copies DURATION and UID even inside one."
-  (unless (fboundp 'icalendar-parse)
+  (unless (mu4e-autotask--icalendar-ast-p)
     (let ((text (mu4e-autotask--icalendar-text handle)))
       (erase-buffer)
       (insert text))))
@@ -1779,7 +2072,7 @@ supply an empty one in the decoded copy of HANDLE and strip it from the reply."
          (ids
           (list
            (concat
-            (if (fboundp 'icalendar-parse)
+            (if (mu4e-autotask--icalendar-ast-p)
                 "\\`"
               ":mailto:")
             (regexp-quote (car from)) "\\'")))
@@ -1858,14 +2151,13 @@ failure after composing, discard the draft."
          ;; again or switch, setting its variables into the bindings above;
          ;; hide the contexts as `mu4e-autotask-send-email' does.
          (mu4e-contexts nil))
-    ;; mu4e bug: `mu4e--view-add-mime-icons' assumes every `gnus-data' text
-    ;; property holds an MM handle, but the gnus-icalendar RSVP buttons store
-    ;; (HANDLE STATUS EVENT) there, so the citation render inside the reply
-    ;; compose crashes on any text/calendar message.  The icons are cosmetic;
-    ;; skip the pass.
-    (if (fboundp 'mu4e--view-add-mime-icons)
-        (cl-letf (((symbol-function 'mu4e--view-add-mime-icons) #'ignore))
-          (mu4e-compose-reply-to organizer))
+    ;; mu4e renders the invitation for a citation and then discards it.  Leave
+    ;; out the calendar, which Gnus cannot read again if it is all-day or has
+    ;; no DTEND.  The second variable covers a multipart/alternative, whose
+    ;; preferred part Gnus displays without consulting the first.
+    (let* ((calendar (rx string-start "text/calendar" string-end))
+           (gnus-ignored-mime-types (cons calendar gnus-ignored-mime-types))
+           (mm-inline-override-types (cons calendar mm-inline-override-types)))
       (mu4e-compose-reply-to organizer))
     (let ((draft (current-buffer))
           (reply-buffer nil)
@@ -1968,21 +2260,30 @@ context."
              (target-fn mu4e-autotask-icalendar-event-target-function)
              (recording (and target-fn (not (eq status 'declined))))
              (refusal
-              (and recording
-                   (condition-case err
-                       (or
-                        ;; org-gcal posts no recurrence, so it would record only
-                        ;; the first occurrence.
-                        (when (mu4e-autotask--icalendar-recurring-p handle)
-                          '(user-error
-                            "Cannot record a recurring event with org-gcal"))
-                        (when-let* ((reason
-                                     (mu4e-autotask--unsafe-text-refusal
-                                      title time location description)))
-                          (list 'user-error reason))
-                        (ignore (mu4e-autotask--require-org-gcal)))
-                     (error
-                      err)))))
+              (and
+               recording
+               (condition-case err
+                   (or
+                    ;; org-gcal posts no recurrence, so it would record only
+                    ;; the first occurrence.
+                    (when (mu4e-autotask--icalendar-recurring-p handle)
+                      '(user-error
+                        "Cannot record a recurring event with org-gcal"))
+                    (when (mu4e-autotask--icalendar-zone-dropped-p handle)
+                      '(user-error
+                        "Cannot read the time zone of the calendar event"))
+                    (when (time-less-p
+                           (gnus-icalendar-event:end-time event)
+                           (gnus-icalendar-event:start-time event))
+                      '(user-error
+                        "Cannot record an event that ends before it starts"))
+                    (when-let* ((reason
+                                 (mu4e-autotask--unsafe-text-refusal
+                                  title time location description)))
+                      (list 'user-error reason))
+                    (ignore (mu4e-autotask--require-org-gcal)))
+                 (error
+                  err)))))
         ;; An RSVP must not go out only for the recording to fail.  But the
         ;; target function may decline this message (returning nil), in which
         ;; case nothing would be recorded.  Signaling an error rather than

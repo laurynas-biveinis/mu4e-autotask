@@ -1826,6 +1826,388 @@ The entry is appended to the target file's buffer."
           (buffer-string))))
       (mu4e-autotask-test--should-leave-unsaved org-file ""))))
 
+(defun mu4e-autotask-test--accept-with-citation (msg)
+  "Accept MSG with mu4e's citation renderer in the draft stub."
+  (let ((gnus-ignored-mime-types nil)
+        (mm-inline-override-types nil))
+    (cl-letf (((symbol-function 'mu4e-compose-reply-to)
+               (lambda (to)
+                 (should (equal "" (mu4e--compose-cite msg)))
+                 (mu4e-autotask-test--reply-to to))))
+      (mu4e-autotask-test--accept-records msg))))
+
+(defun mu4e-autotask-test--timed-invite (fields &optional zone)
+  "Return a request with time FIELDS and optional VTIMEZONE text ZONE."
+  (mu4e-autotask-test--transformed-msg
+   "^\\(BEGIN:VEVENT\nORGANIZER:.*\n\\)DTSTART:.*\nDTEND:.*"
+   (concat zone "\\1" fields)))
+
+(cl-defun
+ mu4e-autotask-test--check-event-time
+ (fields timestamp &key zone (reply-fields fields))
+ "Accept an invitation with time FIELDS, checking its recorded TIMESTAMP.
+ZONE is optional VTIMEZONE text.  The reply must hold REPLY-FIELDS, by default
+FIELDS, and no other time fields."
+ (mu4e-autotask-test--with-rsvp
+   (mu4e-autotask-test--accept-with-citation
+    (mu4e-autotask-test--timed-invite fields zone))
+   (should (member timestamp (split-string mu4e-autotask-test--posted "\n")))
+   (let ((event
+          (cadr
+           (split-string (mu4e-autotask-test--unfolded-reply)
+                         "^\\(?:BEGIN\\|END\\):VEVENT$"))))
+     (should
+      (equal
+       (seq-filter
+        (lambda (line)
+          (string-match-p "^\\(?:DTSTART\\|DTEND\\|DURATION\\)[;:]" line))
+        (split-string event "\n"))
+       (split-string reply-fields "\n"))))))
+
+(defmacro mu4e-autotask-test--with-time-zone (zone &rest body)
+  "Run BODY with TZ set to ZONE and restore the original time zone."
+  (declare (indent 1) (debug t))
+  (let ((original (make-symbol "original")))
+    `(let ((,original (getenv "TZ")))
+       (unwind-protect
+           (progn
+             (setenv "TZ" ,zone)
+             ,@body)
+         (setenv "TZ" ,original)))))
+
+(defconst mu4e-autotask-test--vtimezone
+  "BEGIN:VTIMEZONE
+TZID:Test/Example
+BEGIN:STANDARD
+DTSTART:19701025T040000
+RRULE:FREQ=YEARLY;BYMONTH=10;BYDAY=-1SU
+TZOFFSETFROM:+0300
+TZOFFSETTO:+0200
+END:STANDARD
+BEGIN:DAYLIGHT
+DTSTART:19700329T030000
+RRULE:FREQ=YEARLY;BYMONTH=3;BYDAY=-1SU
+TZOFFSETFROM:+0200
+TZOFFSETTO:+0300
+END:DAYLIGHT
+END:VTIMEZONE
+"
+  "Spring and autumn transitions for Test/Example.")
+
+(ert-deftest mu4e-autotask-test-icalendar-all-day ()
+  "An all-day event is recorded with dates only, through the day before DTEND."
+  (mu4e-autotask-test--check-event-time
+   "DTSTART;VALUE=DATE:20260611\nDTEND;VALUE=DATE:20260612" "<2026-06-11>")
+  (mu4e-autotask-test--check-event-time
+   "DTSTART;VALUE=DATE:20260611\nDTEND;VALUE=DATE:20260614"
+   "<2026-06-11>--<2026-06-13>"))
+
+(ert-deftest mu4e-autotask-test-icalendar-duration ()
+  "DURATION gives a missing end, its days keeping the clock time.
+Unless the start is a floating time, its hours are elapsed time across a clock
+change."
+  (mu4e-autotask-test--check-event-time
+   "DTSTART;VALUE=DATE:20261229\nDURATION:P1W" "<2026-12-29>--<2027-01-04>")
+  (mu4e-autotask-test--with-time-zone "Europe/Vilnius"
+    (mu4e-autotask-test--check-event-time
+     "DTSTART:20260611T150000Z\nDURATION:PT30M" "<2026-06-11 18:00-18:30>")
+    (mu4e-autotask-test--check-event-time
+     "DTSTART:20260611T150000Z\nDURATION:+PT30M" "<2026-06-11 18:00-18:30>"
+     ;; Emacs 31 prints the duration anew.
+     :reply-fields
+     (if (featurep 'icalendar-parser)
+         "DTSTART:20260611T150000Z\nDURATION:PT30M"
+       "DTSTART:20260611T150000Z\nDURATION:+PT30M"))
+    (mu4e-autotask-test--check-event-time
+     "DTSTART:20260328T120000\nDURATION:P1DT1H"
+     "<2026-03-28 12:00>--<2026-03-29 13:00>"))
+  (mu4e-autotask-test--with-time-zone "UTC0"
+    (mu4e-autotask-test--check-event-time
+     "DTSTART;TZID=Test/Example:20260328T120000\nDURATION:P1D"
+     "<2026-03-28 10:00>--<2026-03-29 09:00>"
+     :zone mu4e-autotask-test--vtimezone)
+    (mu4e-autotask-test--check-event-time
+     "DTSTART;TZID=Test/Example:20260329T023000\nDURATION:PT2H"
+     "<2026-03-29 00:30-02:30>"
+     :zone mu4e-autotask-test--vtimezone)))
+
+(ert-deftest mu4e-autotask-test-icalendar-start-only ()
+  "Without DTEND and DURATION, a date lasts a day and a time ends at once.
+The DURATION of an alarm is not the event's."
+  (mu4e-autotask-test--check-event-time
+   "DTSTART;VALUE=DATE:20260611" "<2026-06-11>")
+  (mu4e-autotask-test--check-event-time
+   "DTSTART:20260611T150000\nBEGIN:VALARM\nACTION:DISPLAY\nDESCRIPTION:Soon
+TRIGGER:-PT15M\nREPEAT:2\nDURATION:PT5M\nEND:VALARM"
+   "<2026-06-11 15:00-15:00>"
+   :reply-fields "DTSTART:20260611T150000")
+  ;; Emacs 31 drops a property it cannot read, here not one giving the end.
+  (dolist (unreadable
+           '("PRIORITY:high"
+             "BEGIN:VALARM\nTRIGGER:-PT15M\nDURATION:bad\nEND:VALARM"))
+    (mu4e-autotask-test--check-event-time
+     (concat "DTSTART:20260611T150000\n" unreadable)
+     "<2026-06-11 15:00-15:00>"
+     :reply-fields "DTSTART:20260611T150000")))
+
+(defun mu4e-autotask-test--should-refuse-to-prompt (msg reason)
+  "Assert the invitation MSG is refused for REASON before the prompt.
+Call it inside `mu4e-autotask-test--with-rsvp', where MSG is made."
+  (mu4e-autotask-test--should-refuse reason
+    (mu4e-autotask-test--accept-recording-content msg))
+  (should-not mu4e-autotask-test--prompted))
+
+(defun mu4e-autotask-test--should-refuse-times (fields reason &optional zone)
+  "Assert an invitation with FIELDS is refused for REASON before the prompt.
+FIELDS are time properties, and ZONE is optional VTIMEZONE text."
+  (ert-info
+   (fields)
+   (mu4e-autotask-test--with-rsvp
+     (mu4e-autotask-test--should-refuse-to-prompt
+      (mu4e-autotask-test--timed-invite fields zone) reason))))
+
+(defun mu4e-autotask-test--should-refuse-ends (ends)
+  "Assert each of ENDS, time properties after a DTSTART, is refused as an end."
+  (dolist (end ends)
+    (mu4e-autotask-test--should-refuse-times
+     (concat "DTSTART:20260611T150000Z\n" end)
+     "Cannot read when the calendar event ends")))
+
+(ert-deftest mu4e-autotask-test-icalendar-unusable-duration ()
+  "A DURATION that is unreadable, not positive or overlong is refused."
+  (mu4e-autotask-test--should-refuse-ends
+   '("DURATION:bad"
+     "DURATION:PT"
+     "DURATION:P-1D"
+     "DURATION:PT30"
+     "DURATION:P1DT"
+     "DURATION:PT30Mx"
+     "DURATION:-PT1H"
+     "DURATION:PT0S"
+     "DURATION:P0W"
+     "DURATION:P100000W"
+     "DURATION:P100000D"
+     "DURATION:P100000DT1H"
+     "DURATION:PT10000000H"
+     "DURATION:PT100000000M"
+     "DURATION:PT1H100000000M"
+     "DURATION:PT100000000S"
+     "DURATION:PT1H100000000S"
+     "DURATION:PT1M100000000S")))
+
+(ert-deftest mu4e-autotask-test-icalendar-two-ends ()
+  "An event that gives its end twice is refused, even if the two agree."
+  (mu4e-autotask-test--should-refuse-ends
+   '("DTEND:20260611T160000Z\nDURATION:PT1H"
+     "DTEND:20260611T160000Z\nDTEND:20260611T170000Z")))
+
+(ert-deftest mu4e-autotask-test-icalendar-two-starts ()
+  "An event that gives its start twice is refused.
+Emacs 29 and 30 overlook a name in lowercase and would take the other start."
+  (dolist (name '("DTSTART" "dtstart"))
+    (mu4e-autotask-test--should-refuse-times
+     (concat
+      name
+      ":20260611T150000Z\nDTSTART:20260612T150000Z\nDTEND:20260612T160000Z")
+     "Cannot read when the calendar event starts")))
+
+(ert-deftest mu4e-autotask-test-icalendar-duration-without-default-case-fold ()
+  "A DURATION is read regardless of the default `case-fold-search'."
+  (mu4e-autotask-test--with-rsvp
+    (mu4e-autotask-test--without-default-case-fold
+      (mu4e-autotask-test--accept-recording-content
+       (mu4e-autotask-test--timed-invite
+        "DTSTART:20260611T150000Z\nDURATION:pt1h")))
+    (should
+     (member
+      ;; Emacs 31 prints the duration anew.
+      (if (featurep 'icalendar-parser)
+          "DURATION:PT1H"
+        "DURATION:pt1h")
+      (split-string (mu4e-autotask-test--unfolded-reply) "\n")))))
+
+(ert-deftest mu4e-autotask-test-icalendar-mixed-date-and-time ()
+  "An event with a date at one end and a time at the other is refused.
+So is a date with a DURATION that is not in whole days."
+  (dolist (fields
+           '("DTSTART;VALUE=DATE:20260611\nDTEND:20260611T170000Z"
+             "DTSTART:20260611\nDTEND:20260611T170000Z"
+             "DTSTART:20260611T150000Z\nDTEND;VALUE=DATE:20260612"
+             "DTSTART;VALUE=DATE:20260611\nDURATION:PT1H"
+             "DTSTART;VALUE=DATE:20260611\nDURATION:P1DT1H"))
+    (mu4e-autotask-test--should-refuse-times
+     fields "Cannot read when the calendar event ends"))
+  (mu4e-autotask-test--check-event-time
+   "DTSTART;VALUE=DATE:20260611\nDURATION:P1DT0S" "<2026-06-11>"
+   ;; Emacs 31 prints the duration anew.
+   :reply-fields
+   (if (featurep 'icalendar-parser)
+       "DTSTART;VALUE=DATE:20260611\nDURATION:P1D"
+     "DTSTART;VALUE=DATE:20260611\nDURATION:P1DT0S")))
+
+(ert-deftest mu4e-autotask-test-icalendar-time-marked-as-date ()
+  "A time marked as a date is refused, unless it is a local midnight."
+  (dolist (fields
+           '("DTSTART;VALUE=DATE:20260611T150000Z"
+             "DTSTART; VALUE = DATE ;X-FOO=bar:20260611T150000Z"
+             "DTSTART;VALUE=DATE ;X-FOO=bar:20260611T150000Z"
+             "DTSTART:20260611T150000Z\nDTEND;VALUE=DATE:20260611T160000Z"
+             "RECURRENCE-ID;VALUE=DATE:20260611T150000Z
+DTSTART:20260611T150000Z"))
+    (mu4e-autotask-test--should-refuse-times
+     fields "Calendar event has a time marked as a date"))
+  (mu4e-autotask-test--check-event-time
+   "DTSTART;VALUE=DATE:20260611T000000\nDTEND;VALUE=DATE:20260612T000000"
+   "<2026-06-11>"
+   ;; Emacs 31 prints the dates anew.
+   :reply-fields
+   (if (featurep 'icalendar-parser)
+       "DTSTART;VALUE=DATE:20260611\nDTEND;VALUE=DATE:20260612"
+     "DTSTART;VALUE=DATE:20260611T000000\nDTEND;VALUE=DATE:20260612T000000")))
+
+(ert-deftest mu4e-autotask-test-icalendar-dropped-end ()
+  "An end that the parser drops is refused, not taken for a missing one.
+Emacs 31 drops an end it cannot read, Emacs 29 and 30 one whose name is in
+lowercase."
+  (mu4e-autotask-test--should-refuse-ends
+   (if (featurep 'icalendar-parser)
+       '("DTEND:bad"
+         "DTEND:20260611T160000+0200"
+         "DTEND;FOO:20260611T160000Z"
+         "DURATION:PT1H30S")
+     '("dtend:20260611T160000Z" "duration:PT1H"))))
+
+(ert-deftest mu4e-autotask-test-icalendar-dropped-start ()
+  "A start that the parser drops is not taken for a missing one.
+Emacs 31 drops one with a malformed parameter, Emacs 29 and 30 one whose name is
+in lowercase."
+  (mu4e-autotask-test--should-refuse-times
+   (concat
+    (if (featurep 'icalendar-parser)
+        "DTSTART;FOO:"
+      "dtstart:")
+    "20260611T150000Z\nDTEND:20260611T160000Z")
+   "Cannot read when the calendar event starts"))
+
+(ert-deftest mu4e-autotask-test-icalendar-time-of-next-line ()
+  "A start or end that the parser takes from a later line is refused.
+Emacs 29 and 30 do so after an empty or malformed parameter.  Emacs 31 drops
+such a line."
+  (pcase-dolist (`(,verb . ,fields)
+                 '(("starts" .
+                    "DTSTART;X-FOO=:20260611T150000Z
+RECURRENCE-ID:20260601T090000Z
+DTEND:20260611T160000Z")
+                   ("starts" .
+                    "DTSTART;FOO:20260611T150000Z
+RECURRENCE-ID;X-FOO=bar:20260601T090000Z
+DTEND:20260611T160000Z")
+                   ("ends" .
+                    "DTSTART:20260611T150000Z
+DTEND;X-FOO=:20260611T160000Z
+RECURRENCE-ID:20260618T150000Z")
+                   ("ends" . "DTSTART:20260611T150000Z\nDURATION;X-FOO=:PT1H")))
+    (mu4e-autotask-test--should-refuse-times
+     fields (concat "Cannot read when the calendar event " verb))))
+
+(ert-deftest mu4e-autotask-test-icalendar-time-zone-read ()
+  "An event is recorded at its time if Emacs reads its time zone."
+  (dolist (zone
+           `("Test/Example" ,@(unless (featurep 'icalendar-parser)
+                 '("\"Test/Example\""))))
+    (mu4e-autotask-test--with-time-zone "UTC0"
+      (mu4e-autotask-test--check-event-time
+       (format "DTSTART;TZID=%s:20260611T110000\nDTEND;TZID=%s:20260611T120000"
+               zone zone)
+       "<2026-06-11 08:00-09:00>"
+       :zone mu4e-autotask-test--vtimezone))))
+
+(ert-deftest mu4e-autotask-test-icalendar-unreadable-time ()
+  "A start or end that does not hold a whole, existing date or time is refused.
+All versions take a UTC time with a lowercase designator for a local one, and
+Emacs 29 and 30 move a date or time that does not exist and read on in the next
+line for a time cut in its time zone."
+  (pcase-dolist (`(,verb . ,fields)
+                 '(("starts" . "DTSTART:20260230T100000Z")
+                   ("starts" . "DTSTART;VALUE=DATE:20260230")
+                   ("ends" . "DTSTART:20260611T150000Z\nDTEND:20260611T250000Z")
+                   ("starts"
+                    .
+                    "DTSTART:20260611T150000z\nDTEND:20260611T160000z")
+                   ("ends" . "DTSTART:20260611T150000Z\nDTEND:20260611T160000z")
+                   ("starts" . "DTSTART;TZID=Test/Big\nZone:20260611T110000")
+                   ("ends" .
+                    "DTSTART:20260611T150000Z
+DTEND;TZID=Test/Big\nZone:20260611T230000")))
+    (mu4e-autotask-test--should-refuse-times
+     fields (concat "Cannot read when the calendar event " verb))))
+
+(ert-deftest mu4e-autotask-test-icalendar-cut-time ()
+  "A time whose continuation line lost its leading blank is refused."
+  (dolist (fields
+           '("DTSTART;TZID=Test/Example:20260611T11\n0000"
+             "DTSTART:20260611T150000Z\nDTEND:20260611T1530\n00Z"
+             "DTSTART:20260611T150000Z\nDURATION:PT1\nH"))
+    (mu4e-autotask-test--should-refuse-times
+     fields "Calendar invitation has a line cut short")))
+
+(ert-deftest mu4e-autotask-test-icalendar-date-check-linear-time ()
+  "A long line of TZID parameters does not hang Emacs before the prompt."
+  (let ((line
+         (concat
+          "DTSTART"
+          (string-join (make-list 30000 ";TZID="))
+          ":20260611T150000")))
+    (mu4e-autotask-test--promptly
+      (should-not (mu4e-autotask--icalendar-check-date line)))))
+
+(ert-deftest mu4e-autotask-test-icalendar-parameter-ending-in-tzid ()
+  "A parameter whose name only ends in TZID is not a time zone."
+  (mu4e-autotask-test--with-time-zone "UTC0"
+    (mu4e-autotask-test--check-event-time
+     "DTSTART;X-ORIGINAL-TZID=Test/Example:20260611T150000Z
+DTEND:20260611T160000Z"
+     "<2026-06-11 15:00-16:00>")))
+
+(ert-deftest mu4e-autotask-test-icalendar-zone-on-date-mixed-line-endings ()
+  "A TZID on a date is refused on a line that decoding leaves ending in CRLF.
+Decoding keeps the CRs that a quoted-printable part encodes if its line endings
+are mixed, here by a bare LF at the end."
+  (mu4e-autotask-test--with-rsvp
+    (mu4e-autotask-test--should-refuse-to-prompt
+     (mu4e-autotask-test--raw-invite-msg
+      (concat
+       (mu4e-autotask-test--invite-headers "REQUEST" nil 'quoted-printable)
+       (quoted-printable-encode-string
+        (concat
+         (string-replace
+          "\n" "\r\n"
+          (string-replace
+           "DTSTART:20260611T150000Z\nDTEND:20260611T153000Z"
+           "DTSTART;TZID=Test/Example;VALUE=DATE:20260611"
+           (mu4e-autotask-test--invite-ics "REQUEST")))
+         "\n"))))
+     "Calendar event has a time zone on a date or UTC time")))
+
+(ert-deftest mu4e-autotask-test-icalendar-zone-on-date-or-utc-time ()
+  "A TZID on a date or a UTC time is refused with or without its VTIMEZONE.
+RFC 5545 forbids it, and Gnus versions read such a time differently."
+  (dolist (zone (list nil mu4e-autotask-test--vtimezone))
+    (dolist
+        (fields
+         '("DTSTART;TZID=Test/Example;VALUE=DATE:20260611"
+           "DTSTART;TZID=Test/Example:20260611"
+           "DTSTART;VALUE=DATE;TZID=\"Test/Example\":20260611"
+           "DTSTART;VALUE=DATE;TZID=Test/Example:20260611T000000"
+           "DTSTART;TZID =Test/Example;VALUE=DATE:20260611"
+           "DTSTART:20260611T150000Z\nDTEND;TZID=Test/Example:20260611T160000Z"
+           "DTSTART;TZID=Test/\n Example:20260611T150000Z"
+           "RECURRENCE-ID;TZID=Test/Example:20260611T150000Z
+DTSTART:20260611T150000Z"))
+      (mu4e-autotask-test--should-refuse-times
+       fields "Calendar event has a time zone on a date or UTC time"
+       zone))))
+
 (ert-deftest mu4e-autotask-test-icalendar-installed-org-gcal-keeps-stub ()
   "An org-gcal on `load-path' does not replace the recording stub.
 Skipped once org-gcal is loaded, as `require' would then not load the fake."
@@ -1850,7 +2232,48 @@ Skipped once org-gcal is loaded, as `require' would then not load the fake."
       (delete-directory dir t))))
 
 (defconst mu4e-autotask-test--unrecordable-invitations
-  '(("Recurring"
+  `(,@(mapcar
+       (pcase-lambda (`(,label . ,args))
+         (append
+          (list
+           label
+           '("Cannot read the time zone of the calendar event")
+           #'mu4e-autotask-test--timed-invite)
+          args))
+       (cons
+        `("End in a time zone given with a blank before the equals sign"
+          "DTSTART:20260611T000000Z
+DTEND;TZID =Test/Example;X-FOO=bar:20260611T230000"
+          ,mu4e-autotask-test--vtimezone)
+        (if (featurep 'icalendar-parser)
+            `(("Start in a quoted time zone"
+               "DTSTART;TZID=\"Test/Example\":20260611T110000
+DTEND:20260611T230000Z"
+               ,mu4e-autotask-test--vtimezone)
+              ("End in a quoted time zone"
+               "DTSTART:20260611T000000Z
+DTEND;X-FOO=bar;TZID=\"Test/Example\":20260611T230000"
+               ,mu4e-autotask-test--vtimezone)
+              ("Start before the time zone does"
+               "DTSTART;TZID=Test/Example:20260611T110000
+DTEND:20260611T230000Z"
+               ,(string-replace
+                 "DTSTART:1970" "DTSTART:2027" mu4e-autotask-test--vtimezone)))
+          `(("Start in a time zone given in lowercase"
+             "DTSTART;tzid=Test/Example:20260611T110000
+DTEND:20260611T230000Z"
+             ,mu4e-autotask-test--vtimezone)
+            ;; Not on Emacs 31, where Gnus cannot build a reply without the
+            ;; VTIMEZONE, so the tests that send one would fail.
+            ("End in a time zone that is not defined"
+             "DTSTART:20260611T000000Z
+DTEND;TZID=Test/Example:20260611T230000")
+            ("Start in a time zone without rules"
+             "DTSTART;TZID=Test/Example:20260611T110000
+DTEND:20260611T230000Z"
+             ,(replace-regexp-in-string
+               "^RRULE.*\n" "" mu4e-autotask-test--vtimezone))))))
+    ("Recurring"
      ("Cannot record a recurring event with org-gcal")
      mu4e-autotask-test--recurring-msg)
     ("Recurring by a rule cut short"
@@ -1883,6 +2306,14 @@ Skipped once org-gcal is loaded, as `require' would then not load the fake."
      mu4e-autotask-test--transformed-msg
      "^DTEND:.*\n"
      "\\&RRULE :FREQ=WEEKLY\n")
+    ("End before the start"
+     ("Cannot record an event that ends before it starts")
+     mu4e-autotask-test--timed-invite
+     "DTSTART:20260611T150000Z\nDTEND:20260611T140000Z")
+    ("All-day end before the start"
+     ("Cannot record an event that ends before it starts")
+     mu4e-autotask-test--timed-invite
+     "DTSTART;VALUE=DATE:20260611\nDTEND;VALUE=DATE:20260610")
     ("File-setting text"
      ("Event text must not set file-wide settings: %S" "#+ARCHIVE: /tmp/x::")
      mu4e-autotask-test--request-msg
@@ -1958,7 +2389,8 @@ This holds for invitations whose acceptance is refused too."
   "Accepting an invitation whose event is refused signals an error first.
 So does a tentative answer.  The error comes before the RSVP is sent, once the
 event target function returns a target: org-gcal cannot create recurring
-events, and some text must not be written into the event file."
+events, an end before the start makes no usable timestamp, and some text must
+not be written into the event file."
   (pcase-dolist (`(,label ,refusal ,make-msg . ,args)
                  mu4e-autotask-test--unrecordable-invitations)
     (ert-info
@@ -2046,7 +2478,7 @@ is nothing to refuse.  The target function is called once."
       (should-error (mu4e-autotask-dispatch msg) :type 'user-error))))
 
 (ert-deftest mu4e-autotask-test-icalendar-nested-multipart-parses ()
-  "A base64 calendar part nested in multipart/alternative reaches the prompt."
+  "Accept a base64 all-day calendar part nested in multipart/alternative."
   (mu4e-autotask-test--with-rsvp
     (let ((msg
            (mu4e-autotask-test--raw-invite-msg
@@ -2062,13 +2494,16 @@ is nothing to refuse.  The target function is called once."
              "Content-Type: text/calendar; method=REQUEST; charset=utf-8\n"
              "Content-Transfer-Encoding: base64\n"
              "\n"
-             (base64-encode-string (mu4e-autotask-test--invite-ics "REQUEST"))
+             (base64-encode-string
+              (replace-regexp-in-string
+               "^DTSTART:.*\nDTEND:.*"
+               "DTSTART;VALUE=DATE:20260611"
+               (mu4e-autotask-test--invite-ics "REQUEST")))
              "\n--BND--\n"))))
-      (should-error
-       (mu4e-autotask-test--dispatch-rsvp
-        msg #'mu4e-autotask-test--choose-quit #'ignore)
-       :type 'user-error)
-      (should mu4e-autotask-test--prompted))))
+      (mu4e-autotask-test--accept-with-citation msg)
+      (should
+       (member
+        "<2026-06-11>" (split-string mu4e-autotask-test--posted "\n"))))))
 
 (ert-deftest mu4e-autotask-test-icalendar-nested-unsupported-part ()
   "An invitation with a nested S/MIME part is refused before the prompt."
@@ -2855,13 +3290,6 @@ Only one that an org-capture is open in refuses it."
   "An ORGANIZER property that names nobody is like a missing one."
   (mu4e-autotask-test--should-reply-to "org@example.com" "ORGANIZER:")
   (mu4e-autotask-test--should-reply-to "org@example.com" "ORGANIZER:MAILTO:"))
-
-(defun mu4e-autotask-test--should-refuse-to-prompt (msg reason)
-  "Assert the invitation MSG is refused for REASON before the prompt.
-Call it inside `mu4e-autotask-test--with-rsvp', where MSG is made."
-  (mu4e-autotask-test--should-refuse reason
-    (mu4e-autotask-test--accept-recording-content msg))
-  (should-not mu4e-autotask-test--prompted))
 
 (defun mu4e-autotask-test--should-refuse-to-reply (regexp rep reason)
   "Assert no RSVP goes out, for REASON, if REP replaces iCalendar REGEXP."
