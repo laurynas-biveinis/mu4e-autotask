@@ -691,6 +691,19 @@ visiting them, unsaved changes discarded."
            (kill-buffer buf))
          (delete-file file)))))
 
+(defmacro mu4e-autotask-test--without-default-case-fold (&rest body)
+  "Run BODY with a nil default `case-fold-search' and RSVP drafts folding case.
+The drafts get a local value because without one, a `let' of `case-fold-search'
+made in the draft would bind the default and so reach Gnus's temporary buffers,
+hiding a binding missing there.  Run inside `mu4e-autotask-test--with-rsvp'."
+  (declare (indent 0) (debug t))
+  `(cl-letf (((default-value 'case-fold-search) nil)
+             ((symbol-function 'mu4e-compose-reply-to)
+              (lambda (to)
+                (mu4e-autotask-test--reply-to to)
+                (setq-local case-fold-search t))))
+     ,@body))
+
 (defun mu4e-autotask-test--dispatch-record (msg rules)
   "Dispatch MSG under RULES with the call recorder installed.
 Bind `mu4e-autotask-test--called' to nil and `mu4e-autotask-rules' to RULES
@@ -1741,11 +1754,7 @@ invalid, so the flow must error rather than compose a broken reply."
                    ("BEGIN:valarm" "END:VALARM")
                    ("BEGIN:VALARM" "END:valarm")))
     (mu4e-autotask-test--with-rsvp
-      (cl-letf (((default-value 'case-fold-search) nil)
-                ((symbol-function 'mu4e-compose-reply-to)
-                 (lambda (to)
-                   (mu4e-autotask-test--reply-to to)
-                   (setq-local case-fold-search t))))
+      (mu4e-autotask-test--without-default-case-fold
         (mu4e-autotask-test--accept-recording-content
          (mu4e-autotask-test--alarm-msg begin (concat end "\nEND:VEVENT"))))
       (let ((reply (mu4e-autotask-test--unfolded-reply)))
@@ -4956,10 +4965,10 @@ ATTENDEE;RSVP=TRUE;PARTSTAT=NEEDS-ACTION;CN=Me:MAILTO:me@example.com"
 (ert-deftest mu4e-autotask-test-icalendar-reply-matches-from-in-any-case ()
   "An RSVP answers as its From address listed in another letter case.
 The question whether to send From a listed address compares addresses
-regardless of case, so the match must too, whatever the default
-`case-fold-search'."
+regardless of case, so the match must too, whatever `case-fold-search' is by
+default and in the draft."
   (mu4e-autotask-test--with-rsvp
-    (let ((case-fold-search nil))
+    (mu4e-autotask-test--without-default-case-fold
       (mu4e-autotask-test--accept-recording-content
        (mu4e-autotask-test--transformed-msg
         "MAILTO:me@example\\.com" "MAILTO:ME@Example.COM")))
@@ -4969,6 +4978,39 @@ regardless of case, so the match must too, whatever the default
        (lambda (line) (string-prefix-p "ATTENDEE" line))
        (split-string (mu4e-autotask-test--unfolded-reply) "\r?\n"))
       '("ATTENDEE;RSVP=TRUE;PARTSTAT=ACCEPTED;CN=Me:MAILTO:ME@Example.COM")))))
+
+(ert-deftest mu4e-autotask-test-icalendar-lowercase-mailto-without-case-fold ()
+  "An RSVP finds addresses after a lowercase mailto: with case folding off.
+It goes to the plain organizer address and asks about the user's other listed
+address, even if the draft has its own `case-fold-search'."
+  (mu4e-autotask-test--with-rsvp
+    (let ((questions nil))
+      (mu4e-autotask-test--without-default-case-fold
+        (cl-letf (((symbol-function 'mu4e-personal-addresses)
+                   (lambda (&rest _) '("other.me@example.com"))))
+          (mu4e-autotask-test--dispatch-rsvp
+           (mu4e-autotask-test--transformed-msg
+            "MAILTO:\\(me\\|org\\)@" "mailto:other.\\1@")
+           #'mu4e-autotask-test--choose-accept
+           #'mu4e-autotask-test--send-recording-content
+           (lambda (prompt)
+             (when (string-prefix-p mu4e-autotask-test--from-question prompt)
+               (push prompt questions))
+             t))))
+      (should (equal mu4e-autotask-test--draft-to "other.org@example.com"))
+      (should
+       (equal
+        questions
+        (list
+         (concat
+          mu4e-autotask-test--from-question
+          "other.me@example.com, not me@example.com; send the RSVP From "
+          "other.me@example.com rather than as a new attendee? "))))
+      (should
+       (equal
+        (mu4e-autotask-test--accepted-attendees
+         (mu4e-autotask-test--unfolded-reply))
+        '(("Me" . "other.me@example.com")))))))
 
 (ert-deftest mu4e-autotask-test-icalendar-unsent-rsvp-keeps-context ()
   "An RSVP left before composing does not switch the mu4e context.

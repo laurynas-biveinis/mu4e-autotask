@@ -1317,6 +1317,18 @@ the part's charset."
           (forward-line 0))))
     (current-buffer)))
 
+(defun mu4e-autotask--icalendar-event (handle ids)
+  "Return the Gnus event for the invitation in HANDLE, or nil if it has none.
+IDS is as for `gnus-icalendar-event-from-buffer', but may also hold functions
+called with an attendee's address."
+  (gnus-icalendar-with-decoded-handle
+   handle
+   ;; Gnus on Emacs 29 and 30 strips "MAILTO:" by `case-fold-search'.  Bind
+   ;; it in this buffer, as binding a local value in the draft would not
+   ;; reach it.
+   (let ((case-fold-search t))
+     (gnus-icalendar-event-from-buffer (current-buffer) ids))))
+
 (defun mu4e-autotask--icalendar-reply-from (handle)
   "Return the From of the current draft replying to the invitation in HANDLE.
 Return it as (ADDRESS . NAME), as `mu4e-autotask--icalendar-draft-from' does.
@@ -1329,7 +1341,7 @@ mu4e's personal and alternative addresses."
          (address (car from))
          (listed nil))
     ;; A matcher that never matches visits every attendee.
-    (gnus-icalendar-event-from-handle
+    (mu4e-autotask--icalendar-event
      handle
      (list
       (lambda (attendee)
@@ -1387,39 +1399,38 @@ reply's From (ADDRESS . NAME), as `mu4e-autotask--icalendar-draft-from' returns
 it; the reply answers as that identity.  Emacs 31's reply builder calls
 `string-match' on SUMMARY although it is optional, so when EVENT has none,
 supply an empty one in the decoded copy of HANDLE and strip it from the reply."
-  (let*
-      ( ;; gnus-icalendar matches attendee addresses under
-       ;; `case-fold-search'; match them regardless of case, as
-       ;; `mu4e-autotask--icalendar-reply-from' compares them.
-       (case-fold-search t)
-       (summary-missing (null (gnus-icalendar-event:summary event)))
-       ;; Emacs 31 matches an identity against each attendee's address,
-       ;; Emacs 29 and 30 against the whole ATTENDEE line, which ends in the
-       ;; address; both take a string as a regexp, and 29 and 30 take no
-       ;; function.
-       (ids (list (concat "\\(?:\\`\\|:\\)" (regexp-quote (car from)) "\\'")))
-       ;; An invitation that does not list the user gets an attendee built
-       ;; from these.
-       (user-mail-address (car from))
-       (user-full-name
-        (if (string-blank-p (or (cdr from) ""))
-            user-full-name
-          (cdr from))))
+  (let* ((summary-missing (null (gnus-icalendar-event:summary event)))
+         ;; Emacs 31 matches an identity against each attendee's address,
+         ;; Emacs 29 and 30 against the whole ATTENDEE line, which ends in the
+         ;; address; both take a string as a regexp, and 29 and 30 take no
+         ;; function.
+         (ids (list (concat "\\(?:\\`\\|:\\)" (regexp-quote (car from)) "\\'")))
+         ;; An invitation that does not list the user gets an attendee built
+         ;; from these.
+         (user-mail-address (car from))
+         (user-full-name
+          (if (string-blank-p (or (cdr from) ""))
+              user-full-name
+            (cdr from))))
     (gnus-icalendar-with-decoded-handle
      handle (mu4e-autotask--icalendar-prepare-legacy-reply)
-     (when summary-missing
-       (goto-char (point-min))
-       (let ((case-fold-search t))
-         (re-search-forward "^BEGIN:VEVENT\r?\n"))
-       (insert "SUMMARY:\n"))
-     (when-let* ((built
-                  (gnus-icalendar-event-reply-from-buffer
-                   (current-buffer) status ids)))
-       (if summary-missing
-           ;; Builders render the placeholder as "SUMMARY:" (Emacs 31) or
-           ;; "SUMMARY:<Status>: " (older).
-           (replace-regexp-in-string "^SUMMARY:.*\n" "" built t t)
-         built)))))
+     ;; gnus-icalendar matches attendee addresses under `case-fold-search';
+     ;; match them regardless of case, as `mu4e-autotask--icalendar-reply-from'
+     ;; compares them.  Bind it in this buffer, as in
+     ;; `mu4e-autotask--icalendar-event'.
+     (let ((case-fold-search t))
+       (when summary-missing
+         (goto-char (point-min))
+         (re-search-forward "^BEGIN:VEVENT\r?\n")
+         (insert "SUMMARY:\n"))
+       (when-let* ((built
+                    (gnus-icalendar-event-reply-from-buffer
+                     (current-buffer) status ids)))
+         (if summary-missing
+             ;; Builders render the placeholder as "SUMMARY:" (Emacs 31) or
+             ;; "SUMMARY:<Status>: " (older).
+             (replace-regexp-in-string "^SUMMARY:.*\n" "" built t t)
+           built))))))
 
 ;; mu4e 1.14 copies the parent's parts of these types into a reply; the RSVP
 ;; binds it to nil so it carries none of the invitation's parts.  Declared
@@ -1552,7 +1563,7 @@ context."
   "Run the built-in RSVP flow for the calendar invitation in MSG."
   (mu4e-autotask--with-mime-handle (handle msg "text/calendar")
     (let ((event
-           (gnus-icalendar-event-from-handle
+           (mu4e-autotask--icalendar-event
             handle (mu4e-personal-addresses 'no-regexp))))
       (unless (and event (gnus-icalendar-event-request-p event))
         (user-error "Not a calendar meeting request"))
