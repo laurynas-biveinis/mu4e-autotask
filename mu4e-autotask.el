@@ -112,19 +112,22 @@ error.  Every rule must supply an :action-fn."
 
 (defcustom mu4e-autotask-handle-icalendar t
   "Whether to handle calendar invitations not matched by any rule.
-When non-nil, dispatching a message that mu flagged `calendar' and that no
-rule in `mu4e-autotask-rules' matched runs the built-in invitation handler:
-prompt for accept / tentative / decline, compose the iTIP reply to the
-meeting organizer, and confirm before sending.  An invitation whose message
-file `mu4e-autotask-msg-content' would refuse as unsupported, such as one with
-an encrypted or opaque-signed S/MIME part, is refused before the prompt without
+When non-nil, dispatching a message that mu flagged `calendar' and that no rule
+in `mu4e-autotask-rules' matched runs the built-in invitation handler: prompt
+for accept / tentative / decline, compose the iTIP reply to the meeting
+organizer, and confirm before sending.  An invitation whose message file
+`mu4e-autotask-msg-content' would refuse as unsupported, such as one with an
+encrypted or opaque-signed S/MIME part, is refused before the prompt without
 being decrypted.  The handler switches to the reply's mu4e context, asking for
 one before the prompt if `mu4e-compose-context-policy' says to.  Hooks run while
 the reply is composed see `mu4e-contexts' as nil; `mu4e-context-current' still
 returns the reply's context in them.  The reply answers as the address it is
-sent From; when the invitation lists you only under other of your addresses,
-the handler asks about each whether to send it From that address rather than as
-a new attendee."
+sent From; when the invitation lists you only under other of your addresses, the
+handler asks about each whether to send it From that address rather than as a
+new attendee.  No RSVP is sent if the invitation's organizer, the event or
+occurrence it is for or whether it lists you cannot be read, if Gnus would leave
+your answer out of it, or if it would answer only one of several events in the
+invitation."
   :type 'boolean
   :group 'mu4e-autotask)
 
@@ -138,15 +141,14 @@ invitation handler only sends the RSVP reply and never records events.
 Recording goes through `mu4e-autotask-create-org-gcal-event', which see, and
 requires org-gcal, which is loaded on first use and is not a declared package
 dependency.  If the function returns a target, an error is signaled and the RSVP
-is not sent when accepting, also tentatively, an invitation with a recurrence
-rule (RRULE), as org-gcal cannot create recurring events, or one whose title,
-location or description holds text that `mu4e-autotask-create-org-gcal-event'
-refuses as unsafe, and when org-gcal is missing or fails to load.  A nil
-return lets the RSVP go out in all these cases.  Any other refusal from
-`mu4e-autotask-create-org-gcal-event', such as for a malformed target or an Org
-capture into the file in progress, is shown as a warning after the RSVP has been
-sent.  Declined invitations never create events, and the function is not called
-for them.
+is not sent when accepting, also tentatively, an invitation to a recurring
+event, which org-gcal cannot create, or one whose title, location or description
+holds text that `mu4e-autotask-create-org-gcal-event' refuses as unsafe, and
+when org-gcal is missing or fails to load.  A nil return lets the RSVP go out in
+all these cases.  Any other refusal from `mu4e-autotask-create-org-gcal-event',
+such as for a malformed target or an Org capture into the file in progress, is
+shown as a warning after the RSVP has been sent.  Declined invitations never
+create events, and the function is not called for them.
 
 For example:
 
@@ -1278,12 +1280,27 @@ Return one of the symbols `accepted', `tentative' or `declined'; signal a
     (?d 'declined)
     (_ (user-error "RSVP cancelled"))))
 
-(defun mu4e-autotask--icalendar-organizer (msg event)
+(defun mu4e-autotask--icalendar-organizer (msg event handle)
   "Return the organizer email address of EVENT from invitation MSG.
-Fall back to the Reply-To and From addresses of MSG; signal a `user-error'
-when no address is found."
-  (let ((organizer (gnus-icalendar-event:organizer event)))
-    (or (and organizer (not (zerop (length organizer))) organizer)
+Fall back to the Reply-To and From addresses of MSG if the invitation in HANDLE,
+from which EVENT was parsed, names no organizer.  Signal a `user-error' when it
+names several, its organizer was not read as one email address or no address is
+found."
+  (let* ((organizer (or (gnus-icalendar-event:organizer event) ""))
+         (lines
+          ;; One with only a name or SENT-BY is an organizer, too.
+          (seq-difference (mu4e-autotask--icalendar-event-lines handle
+                                                                "ORGANIZER")
+                          '("ORGANIZER:" "ORGANIZER:mailto:")
+                          #'string-equal-ignore-case))
+         (line (car lines)))
+    (unless (if line
+                (and (null (cdr lines))
+                     (mu4e-autotask--icalendar-email-address-p organizer)
+                     (mu4e-autotask--icalendar-address-read-p line organizer))
+              (string-empty-p organizer))
+      (user-error "Cannot read who organizes the meeting"))
+    (or (and line organizer)
         (mu4e-contact-email (car (mu4e-message-field msg :reply-to)))
         (mu4e-contact-email (car (mu4e-message-field msg :from)))
         (user-error "Cannot find the meeting organizer"))))
@@ -1317,6 +1334,322 @@ the part's charset."
           (forward-line 0))))
     (current-buffer)))
 
+(defun mu4e-autotask--icalendar-next-component (name)
+  "Move past the next component NAME in the current buffer.
+The buffer holds unfolded iCalendar text.  Return where the component begins, or
+nil if there is none.  Signal a `user-error' if a BEGIN or END line is malformed
+or missing, as the parsers would then take other lines for the component."
+  (let ((case-fold-search t)
+        (regexp "^\\(?:BEGIN\\|END\\)[^[:alnum:]\n].*\\(?:%s\\).*"))
+    (when (re-search-forward (format regexp name) nil t)
+      (let ((begin (match-beginning 0)))
+        (unless (and (string-equal-ignore-case
+                      (match-string 0) (concat "BEGIN:" name))
+                     ;; A nested component does not extend past its event.
+                     (re-search-forward (format regexp
+                                                (concat name "\\|VEVENT"))
+                                        nil t)
+                     (string-equal-ignore-case
+                      (match-string 0) (concat "END:" name)))
+          (user-error "Malformed %s in calendar invitation" name))
+        begin))))
+
+(defun mu4e-autotask--icalendar-text (handle)
+  "Return the unfolded text of HANDLE's invitation without nested components.
+These are alarms and those of RFC 9073, whose properties are not the event's."
+  (gnus-icalendar-with-decoded-handle
+   handle
+   (let ((case-fold-search t)
+         ;; Emacs 31 reads the text as the user's hooks leave it, except that
+         ;; it parses the event without the pre-unfolding one if no line is
+         ;; folded.  Older versions do not run them and may lack the functions
+         ;; that an init file shared with Emacs 31 puts there.
+         (run-hooks-p (fboundp 'icalendar-parse)))
+     (when run-hooks-p
+       (run-hooks 'icalendar-pre-unfolding-hook))
+     (let ((text
+            (replace-regexp-in-string "\r?\n[ \t]\\|\r$" "" (buffer-string))))
+       (erase-buffer)
+       (insert text))
+     (when run-hooks-p
+       (run-hooks 'icalendar-pre-parsing-hook))
+     (dolist (name '("VALARM" "VLOCATION" "VRESOURCE" "PARTICIPANT"))
+       (goto-char (point-min))
+       (while-let ((begin (mu4e-autotask--icalendar-next-component name)))
+         (forward-line 1)
+         (delete-region begin (point))))
+     (buffer-string))))
+
+(defun mu4e-autotask--icalendar-events (handle)
+  "Return the text of each event of the invitation in HANDLE.
+It is as `mu4e-autotask--icalendar-text' returns it."
+  (with-temp-buffer
+    (insert (mu4e-autotask--icalendar-text handle))
+    (goto-char (point-min))
+    (let ((events nil))
+      (while-let ((begin (mu4e-autotask--icalendar-next-component "VEVENT")))
+        (push (buffer-substring begin (point)) events))
+      (nreverse events))))
+
+(defun mu4e-autotask--icalendar-lines (text &rest names)
+  "Return the property lines NAMES of the unfolded iCalendar TEXT.
+Take them from the text, as the parsers drop or misread a property without
+telling.  A line only has to start with the whole name, as they also drop one
+without a delimiter right after it.  Signal a `user-error' if one is cut short,
+except an ATTENDEE, who may be somebody else: it then ends in a newline, so that
+no address matches it."
+  (with-temp-buffer
+    (insert text)
+    (goto-char (point-min))
+    (let ((case-fold-search t)
+          (regexp
+           (concat "^" (regexp-opt names t) "\\(?:[^[:alnum:]\n-].*\\)?$"))
+          (lines nil))
+      (while (re-search-forward regexp nil t)
+        (let ((line (match-string 0)))
+          ;; The parsers drop a continuation line that lost its leading blank.
+          ;; One cut off at or inside "mailto:" looks like a property.
+          (when (or (looking-at-p "\n+m?a?i?l?t?o:")
+                    (not (looking-at-p "\n+[[:alnum:]_-]+ *[;:]\\|\n*\\'")))
+            (unless (member "ATTENDEE" names)
+              (user-error "Calendar invitation has a line cut short"))
+            (setq line (concat line "\n")))
+          (push line lines)))
+      (nreverse lines))))
+
+(defun mu4e-autotask--icalendar-event-lines (handle &rest names)
+  "Return the property lines NAMES of the first event in HANDLE.
+They are as `mu4e-autotask--icalendar-lines' returns them."
+  (apply #'mu4e-autotask--icalendar-lines
+         (or (car (mu4e-autotask--icalendar-events handle)) "")
+         names))
+
+(defun mu4e-autotask--icalendar-value (line)
+  "Return the value of the iCalendar property LINE.
+Return nil if it has none or a quote in its parameters is not closed."
+  ;; A quoted parameter may hold a colon.
+  (when (string-match "\\`[^\":]*\\(?:\"[^\"]*\"[^\":]*\\)*:" line)
+    (substring line (match-end 0))))
+
+(defun mu4e-autotask--icalendar-address-value (line)
+  "Return the value of the ATTENDEE or ORGANIZER LINE.
+The parsers take an unclosed quote in its parameters for text."
+  (or (mu4e-autotask--icalendar-value line) (string-trim-left line "[^:]*:")))
+
+(defun mu4e-autotask--icalendar-naming-lines (lines)
+  "Return those of the ATTENDEE LINES that name somebody.
+Leave out only those without an EMAIL parameter whose value is empty or a bare
+\"mailto:\"."
+  (seq-remove
+   (lambda (line)
+     (and (member
+           (mu4e-autotask--icalendar-value (downcase line)) '("" "mailto:"))
+          (not (mu4e-autotask--icalendar-other-email line))))
+   lines))
+
+(defun mu4e-autotask--icalendar-email-address-p (address)
+  "Return non-nil if ADDRESS is one plain email address.
+Percent-encoding, a query, a list, or a comment or quotes around it make it
+something else, and so does a slash in front, which \"mailto://\" leaves."
+  (string-match-p
+   (rx
+    string-start
+    (any alnum "!#$&*+=^_`{|}~.-")
+    (* (any alnum "!#$&'*+/=^_`{|}~.-"))
+    "@"
+    alnum
+    (opt (* (any alnum "_.-")) alnum)
+    string-end)
+   address))
+
+(defun mu4e-autotask--icalendar-address-read-p (line address)
+  "Return non-nil if ADDRESS, as the parser read it, is the one in LINE.
+It is an email address after \"mailto:\", without which Emacs 31 drops it, or a
+URI that names somebody by other means.  The parsers may take another part of a
+malformed line for it, or a part of a later line.  Gnus only strips \"mailto:\",
+on Emacs 29 and 30 with all that is before the last one."
+  (let ((case-fold-search t)
+        (value (mu4e-autotask--icalendar-address-value line)))
+    (if (mu4e-autotask--icalendar-email-address-p address)
+        (string-equal-ignore-case value (concat "mailto:" address))
+      (and
+       ;; Another scheme before an email address may be the rest of an unquoted
+       ;; name, and a colon or semicolon may start another address.
+       (string-match-p
+        (rx
+         string-start
+         (or (seq "sip" (opt "s") ":" (+ (not (any blank "<>\"%?,:;"))))
+             (seq
+              (any "a-z")
+              (* (any "a-z0-9+.-"))
+              ":"
+              (* "/")
+              (+ (not (any blank "<>\"%?,@/")))
+              (opt "/" (* (not (any blank "<>\"%?,:;"))))))
+         string-end)
+        address)
+       (equal (string-trim-left value "mailto:") address)))))
+
+(defun mu4e-autotask--icalendar-parameter-regexp (name)
+  "Return a regexp matching the iCalendar parameter NAME up to its value.
+It allows blanks around NAME, with which the parsers skip the parameter without
+telling."
+  (concat ";[[:blank:]]*" name "[[:blank:]]*="))
+
+(defun mu4e-autotask--icalendar-other-email (line)
+  "Return the EMAIL parameter of LINE unless it is its address.
+RFC 7986 has it identify an ATTENDEE or ORGANIZER whose address recipients would
+not recognize.  Gnus ignores it."
+  (let ((case-fold-search t)
+        (start (mu4e-autotask--icalendar-parameter-regexp "EMAIL")))
+    ;; The parsers take an unclosed quote for text.  Take several EMAILs
+    ;; together, so that they are not one plain address.
+    (when (string-match
+           (concat
+            start "\\(\\(?:.*" start "\\)?\\(?:\"[^\"]*\"\\|[^;:]\\)+\\)")
+           line)
+      (let ((email (string-replace "\"" "" (match-string 1 line))))
+        (unless (or (string-empty-p email)
+                    (string-suffix-p (concat ":mailto:" email) line t))
+          email)))))
+
+(defun mu4e-autotask--icalendar-own-p (email address)
+  "Return non-nil if EMAIL is one plain address, and the user's.
+The user's addresses are ADDRESS, from which the reply goes out, the variable
+`user-mail-address' and mu4e's personal and alternative addresses."
+  (and (mu4e-autotask--icalendar-email-address-p email)
+       (or (member-ignore-case email (list address user-mail-address))
+           (mu4e-personal-or-alternative-address-p email))))
+
+(defun mu4e-autotask--icalendar-attendee-read-p (line attendee address)
+  "Return non-nil if ATTENDEE, as the parser read it, is whom LINE names.
+An EMAIL parameter, which Gnus ignores, must be one plain address that is not
+the user's.  ADDRESS is as for `mu4e-autotask--icalendar-own-p'."
+  (and (mu4e-autotask--icalendar-address-read-p line attendee)
+       (let ((other (mu4e-autotask--icalendar-other-email line)))
+         (or (not other)
+             (and (mu4e-autotask--icalendar-email-address-p other)
+                  (not (mu4e-autotask--icalendar-own-p other address)))))))
+
+(defun mu4e-autotask--icalendar-check-uid (handle reply)
+  "Signal a `user-error' if REPLY names another event than HANDLE is for.
+The Emacs 31 parser misreads an escaped backslash before \"n\", drops the text
+up to a tab and, after a parameter, takes text in the value for another one.
+Gnus then prints the UID from what was parsed, without parameters and with each
+backslash, comma and semicolon escaped, so ignore these differences."
+  (cl-flet
+   ((value
+     (line)
+     (replace-regexp-in-string
+      "\\\\\\([\\,;]\\)" "\\1" (mu4e-autotask--icalendar-value line))))
+   (let ((line (car (mu4e-autotask--icalendar-event-lines handle "UID")))
+         (built (mu4e-autotask--icalendar-lines reply "UID")))
+     (unless (and (length= built 1) (equal (value (car built)) (value line)))
+       (user-error "Cannot read which event the invitation is for")))))
+
+(defun mu4e-autotask--icalendar-time-p (line)
+  "Return non-nil if the iCalendar property LINE ends in a date or date-time.
+One that does not exist is none, as Emacs 29 and 30 move it to another day or
+hour.  Neither is one with a UTC designator in lowercase, as the parsers ignore
+it and keep the time."
+  (let ((case-fold-search nil))
+    (and (string-match
+          (rx
+           ":" (group (= 4 digit)) (group (= 2 digit)) (group (= 2 digit))
+           (opt
+            (any "Tt")
+            (or (seq (any "01") digit) (seq "2" (any "0-3")))
+            (any "0-5")
+            digit
+            ;; A leap second is valid.
+            (or (seq (any "0-5") digit) "60")
+            (opt "Z"))
+           string-end)
+          line)
+         (calendar-date-is-valid-p
+          (mapcar
+           (lambda (group)
+             (string-to-number (match-string group line)))
+           '(2 3 1))))))
+
+(defun mu4e-autotask--icalendar-check-event (handle event)
+  "Signal a `user-error' if no reply can name the event or occurrence in HANDLE.
+Also signal one if HANDLE names several, of which Gnus on Emacs 31 answers the
+first, or holds several events, unless the first is their series.  EVENT is the
+Gnus event parsed from HANDLE.  This needs no reply, unlike
+`mu4e-autotask--icalendar-check-uid' and
+`mu4e-autotask--icalendar-check-occurrence'."
+  (let* ((events (mu4e-autotask--icalendar-events handle))
+         (uids
+          (mapcar
+           (lambda (text)
+             (mu4e-autotask--icalendar-value
+              (or (car (mu4e-autotask--icalendar-lines text "UID")) "")))
+           events)))
+    ;; A reply names its event only by the UID.
+    (when
+        (or
+         ;; For a line cut inside a parameter, the Emacs 29 and 30 parsers take
+         ;; the value from the next one.
+         (member (car uids) '(nil ""))
+         (cdr (mu4e-autotask--icalendar-lines (car events) "UID"))
+         (string-blank-p (or (gnus-icalendar-event:uid event) "")))
+      (user-error "Cannot read which event the invitation is for"))
+    (let* ((lines (mu4e-autotask--icalendar-lines (car events) "RECURRENCE-ID"))
+           (line (car lines)))
+      ;; Emacs 29 and 30 copy the line to the reply even if it is cut inside a
+      ;; parameter, so comparing the two would not tell.
+      (when (or (cdr lines)
+                (and line (not (mu4e-autotask--icalendar-time-p line))))
+        (user-error "Cannot read which occurrence the invitation is for"))
+      ;; Gnus answers only the first event, which covers the others only if it
+      ;; is their series.
+      (when (and (cdr uids)
+                 (or line
+                     (not (mu4e-autotask--icalendar-recurring-p handle))
+                     (remove (car uids) uids)))
+        (user-error "Cannot answer an invitation to several events at once")))))
+
+(defun mu4e-autotask--icalendar-recurring-p (handle)
+  "Return non-nil if the first event in HANDLE stands for several occurrences.
+Gnus reads only RRULE.  A RANGE extends RECURRENCE-ID to all later occurrences,
+or to all earlier ones in old invitations."
+  (or (mu4e-autotask--icalendar-event-lines handle "RRULE" "RDATE")
+      (let ((case-fold-search t))
+        (seq-some
+         (lambda (line)
+           (string-match-p
+            (mu4e-autotask--icalendar-parameter-regexp "RANGE") line))
+         (mu4e-autotask--icalendar-event-lines handle "RECURRENCE-ID")))))
+
+(defun mu4e-autotask--icalendar-check-answer (reply status address)
+  "Signal a `user-error' unless REPLY gives STATUS as the answer of ADDRESS.
+Gnus on Emacs 31 leaves the answer out if the parser found no PARTSTAT that it
+knows, and on Emacs 29 and 30 drops the address after a PARTSTAT that is the
+last parameter.  Another attendee may have the same status."
+  (let ((case-fold-search t))
+    (unless (string-match-p
+             (format "^ATTENDEE;\\(?:.*;\\)?PARTSTAT=%s\\(?:;.*\\)?:mailto:%s$"
+                     status (regexp-quote address))
+             reply)
+      (user-error "Cannot put your answer into the RSVP"))))
+
+(defun mu4e-autotask--icalendar-check-occurrence (handle reply)
+  "Signal a `user-error' if REPLY does not name the occurrence HANDLE is for.
+The Emacs 31 parser can drop the property or a parameter such as the time zone.
+Gnus then prints names in uppercase and quotes only where needed, so ignore case
+and quotes."
+  (when-let* ((line
+               (car
+                (mu4e-autotask--icalendar-event-lines handle "RECURRENCE-ID"))))
+    (let ((built (mu4e-autotask--icalendar-lines reply "RECURRENCE-ID")))
+      (unless (and (length= built 1)
+                   (string-equal-ignore-case
+                    (string-replace
+                     "\"" "" (car built))
+                    (string-replace "\"" "" line)))
+        (user-error "Cannot read which occurrence the invitation is for")))))
+
 (defun mu4e-autotask--icalendar-event (handle ids)
   "Return the Gnus event for the invitation in HANDLE, or nil if it has none.
 IDS is as for `gnus-icalendar-event-from-buffer', but may also hold functions
@@ -1329,82 +1662,127 @@ called with an attendee's address."
    (let ((case-fold-search t))
      (gnus-icalendar-event-from-buffer (current-buffer) ids))))
 
+(defun mu4e-autotask--icalendar-listed (handle address)
+  "Return how the invitation in HANDLE lists the user, as (LISTED . UNREAD).
+LISTED holds the user's addresses among the attendees of the first event, and
+UNREAD is non-nil if one of the attendees was not read.  ADDRESS is as for
+`mu4e-autotask--icalendar-own-p'."
+  (let* ((lines
+          (mu4e-autotask--icalendar-naming-lines
+           (mu4e-autotask--icalendar-event-lines handle "ATTENDEE")))
+         (unread lines)
+         (listed nil))
+    ;; A matcher that never matches visits every attendee, in the order of
+    ;; LINES.
+    (mu4e-autotask--icalendar-event
+     handle
+     (list
+      (lambda (attendee)
+        (when (and unread
+                   (mu4e-autotask--icalendar-attendee-read-p
+                    (car unread) attendee address))
+          (pop unread))
+        (when (and (mu4e-autotask--icalendar-own-p attendee address)
+                   (seq-some
+                    (lambda (line)
+                      (mu4e-autotask--icalendar-address-read-p line attendee))
+                    lines))
+          (push attendee listed))
+        nil)))
+    (cons (nreverse listed) unread)))
+
+(defun mu4e-autotask--icalendar-check-unlisted (handle address listed unread)
+  "Signal a `user-error' if the invitation in HANDLE may still list the user.
+That is as an attendee who was not read or whose EMAIL parameter is the user's
+or not one plain address, or in a later event, which the reply does not answer.
+The user declined to answer as those in LISTED.  LISTED and UNREAD are as
+`mu4e-autotask--icalendar-listed' returns them for ADDRESS."
+  (when unread
+    (user-error "Cannot read whether the invitation lists you"))
+  (when (seq-some
+         (lambda (line)
+           (let* ((case-fold-search t)
+                  (attendee
+                   (string-trim (mu4e-autotask--icalendar-address-value line)
+                                "mailto:")))
+             (not
+              (and (mu4e-autotask--icalendar-attendee-read-p
+                    line attendee address)
+                   (or (not (mu4e-autotask--icalendar-own-p attendee address))
+                       (member-ignore-case attendee listed))))))
+         (mu4e-autotask--icalendar-naming-lines
+          (mapcan
+           (lambda (text) (mu4e-autotask--icalendar-lines text "ATTENDEE"))
+           (cdr (mu4e-autotask--icalendar-events handle)))))
+    (user-error "Cannot answer an invitation to several events at once")))
+
 (defun mu4e-autotask--icalendar-reply-from (handle)
   "Return the From of the current draft replying to the invitation in HANDLE.
 Return it as (ADDRESS . NAME), as `mu4e-autotask--icalendar-draft-from' does.
 When the invitation lists the user only under other addresses than From, ask
 about each in turn whether to send the reply From it; set From to the first one
 agreed, with From's name, and if none is, keep From, which the reply adds as an
-attendee.  The user's addresses are From, the variable `user-mail-address' and
-mu4e's personal and alternative addresses."
-  (let* ((from (mu4e-autotask--icalendar-draft-from))
-         (address (car from))
-         (listed nil))
-    ;; A matcher that never matches visits every attendee.
-    (mu4e-autotask--icalendar-event
-     handle
-     (list
-      (lambda (attendee)
-        (when (or (member-ignore-case attendee (list address user-mail-address))
-                  (mu4e-personal-or-alternative-address-p attendee))
-          (push attendee listed))
-        nil)))
-    (setq listed (nreverse listed))
-    (if-let* (((not (member-ignore-case address listed)))
-              ;; An unanchored alternative-address regexp may list another's
-              ;; address as the user's, so ask about each, and declining all
-              ;; answers as From.
-              (chosen
-               (seq-find
-                (lambda (candidate)
-                  (y-or-n-p
-                   (format
-                    (concat
-                     "The invitation lists you as %s, not %s; send the RSVP "
-                     "From %s rather than as a new attendee? ")
-                    candidate address candidate)))
-                listed)))
-        (progn
-          ;; As `message-use-alternative-email-as-from' rewrites From.
-          (message-replace-header "From" (message-make-from (cdr from) chosen))
-          (mu4e-autotask--icalendar-draft-from))
-      from)))
+attendee.  Instead of adding From, signal a `user-error' as
+`mu4e-autotask--icalendar-check-unlisted' does.  For the user's addresses, see
+`mu4e-autotask--icalendar-own-p'."
+  (pcase-let* ((from (mu4e-autotask--icalendar-draft-from))
+               (address (car from))
+               (`(,listed . ,unread)
+                (mu4e-autotask--icalendar-listed handle address)))
+    (if (member-ignore-case address listed)
+        from
+      ;; An unanchored alternative-address regexp may list another's address as
+      ;; the user's, so ask about each, and declining all answers as From.
+      (if-let* ((chosen
+                 (seq-find
+                  (lambda (candidate)
+                    (y-or-n-p
+                     (format
+                      (concat
+                       "The invitation lists you as %s, not %s; send the RSVP "
+                       "From %s rather than as a new attendee? ")
+                      candidate address candidate)))
+                  listed)))
+          (progn
+            ;; As `message-use-alternative-email-as-from' rewrites From.
+            (message-replace-header
+             "From" (message-make-from (cdr from) chosen))
+            (mu4e-autotask--icalendar-draft-from))
+        (mu4e-autotask--icalendar-check-unlisted handle address listed unread)
+        from))))
 
-(defun mu4e-autotask--icalendar-prepare-legacy-reply ()
-  "Remove alarms from the decoded copy before Gnus builds the reply.
-On Emacs 29 and 30, Gnus copies DURATION even inside a VALARM."
-  ;; Omit the obsolete call on 31.  Older bytecode must also work
-  ;; when loaded after an Emacs upgrade.
-  (unless (or (eval-when-compile
-                (fboundp 'icalendar-parse))
-              (fboundp 'icalendar-parse))
-    ;; Gnus reuses the unfolding buffer, so it cannot be its own input.
-    (let ((unfolded (icalendar--get-unfolded-buffer (current-buffer)))
-          (case-fold-search t))
+(defun mu4e-autotask--icalendar-prepare-legacy-reply (handle)
+  "Remove nested components from the current buffer, the decoded copy of HANDLE.
+On Emacs 29 and 30, Gnus copies DURATION and UID even inside one."
+  (unless (fboundp 'icalendar-parse)
+    (let ((text (mu4e-autotask--icalendar-text handle)))
       (erase-buffer)
-      (insert-buffer-substring unfolded)
-      (goto-char (point-min))
-      (while (re-search-forward "^BEGIN:VALARM$" nil t)
-        (let ((begin (match-beginning 0)))
-          (unless (and (re-search-forward "^END:\\(VALARM\\|VEVENT\\)$" nil t)
-                       (equal (upcase (match-string 1)) "VALARM"))
-            (user-error "Unterminated VALARM in calendar invitation"))
-          (forward-line 1)
-          (delete-region begin (point)))))))
+      (insert text))))
 
 (defun mu4e-autotask--icalendar-build-reply (handle event status from)
   "Return the iTIP STATUS reply text to the invitation EVENT, or nil.
 HANDLE is the text/calendar MIME handle EVENT was parsed from.  FROM is the
 reply's From (ADDRESS . NAME), as `mu4e-autotask--icalendar-draft-from' returns
-it; the reply answers as that identity.  Emacs 31's reply builder calls
+it; the reply answers as that identity.  Signal a `user-error' as
+`mu4e-autotask--icalendar-check-uid',
+`mu4e-autotask--icalendar-check-occurrence' and
+`mu4e-autotask--icalendar-check-answer' do.  Emacs 31's reply builder calls
 `string-match' on SUMMARY although it is optional, so when EVENT has none,
 supply an empty one in the decoded copy of HANDLE and strip it from the reply."
   (let* ((summary-missing (null (gnus-icalendar-event:summary event)))
-         ;; Emacs 31 matches an identity against each attendee's address,
-         ;; Emacs 29 and 30 against the whole ATTENDEE line, which ends in the
-         ;; address; both take a string as a regexp, and 29 and 30 take no
-         ;; function.
-         (ids (list (concat "\\(?:\\`\\|:\\)" (regexp-quote (car from)) "\\'")))
+         ;; Emacs 31 matches an identity against each attendee's address
+         ;; without "mailto:" and answers only for the first match, so match all
+         ;; of it: a misread one may end in ":mailto:" and the user's.  Emacs 29
+         ;; and 30 match against the whole ATTENDEE line.  Both take a string as
+         ;; a regexp, and 29 and 30 take no function.  The user's address in
+         ;; another URI scheme is not the user.
+         (ids
+          (list
+           (concat
+            (if (fboundp 'icalendar-parse)
+                "\\`"
+              ":mailto:")
+            (regexp-quote (car from)) "\\'")))
          ;; An invitation that does not list the user gets an attendee built
          ;; from these.
          (user-mail-address (car from))
@@ -1413,7 +1791,7 @@ supply an empty one in the decoded copy of HANDLE and strip it from the reply."
               user-full-name
             (cdr from))))
     (gnus-icalendar-with-decoded-handle
-     handle (mu4e-autotask--icalendar-prepare-legacy-reply)
+     handle (mu4e-autotask--icalendar-prepare-legacy-reply handle)
      ;; gnus-icalendar matches attendee addresses under `case-fold-search';
      ;; match them regardless of case, as `mu4e-autotask--icalendar-reply-from'
      ;; compares them.  Bind it in this buffer, as in
@@ -1426,6 +1804,9 @@ supply an empty one in the decoded copy of HANDLE and strip it from the reply."
        (when-let* ((built
                     (gnus-icalendar-event-reply-from-buffer
                      (current-buffer) status ids)))
+         (mu4e-autotask--icalendar-check-uid handle built)
+         (mu4e-autotask--icalendar-check-occurrence handle built)
+         (mu4e-autotask--icalendar-check-answer built status (car from))
          (if summary-missing
              ;; Builders render the placeholder as "SUMMARY:" (Emacs 31) or
              ;; "SUMMARY:<Status>: " (older).
@@ -1461,17 +1842,16 @@ the encoded header.  Signal a `user-error' when From has no address."
 ;; than delegating to it: loading mu4e-icalendar installs global advice on
 ;; `gnus-icalendar-reply'; its gnus-icalendar org-capture/diary side effects
 ;; would record the event before the send is confirmed, conflicting with the
-;; org-gcal recording here; and it neither returns the organizer nor leaves
-;; the compose buffer current as `mu4e-autotask-do-send-email' requires.
-(defun mu4e-autotask--icalendar-compose-rsvp (msg handle event status)
-  "Compose the iTIP STATUS reply to the invitation EVENT from MSG.
-HANDLE is the text/calendar MIME handle the reply is built from.  Leave the
-compose buffer current and return the organizer address the reply goes to.
-Signal a `user-error' as `mu4e-autotask--icalendar-organizer' and
-`mu4e-autotask--icalendar-reply-from' do, or when no reply can be built; on a
+;; org-gcal recording here; and it does not leave the compose buffer current
+;; as `mu4e-autotask-do-send-email' requires.
+(defun mu4e-autotask--icalendar-compose-rsvp (organizer handle event status)
+  "Compose the iTIP STATUS reply to the invitation EVENT.
+ORGANIZER is the address the reply goes to and HANDLE the text/calendar MIME
+handle it is built from.  Leave the compose buffer current.  Signal a
+`user-error' as `mu4e-autotask--icalendar-reply-from' and
+`mu4e-autotask--icalendar-build-reply' do, or when no reply can be built; on a
 failure after composing, discard the draft."
-  (let* ((organizer (mu4e-autotask--icalendar-organizer msg event))
-         (message-signature nil)
+  (let* ((message-signature nil)
          (message-cite-function #'mu4e-message-cite-nothing)
          (mu4e-compose-reply-include-mime-types nil)
          ;; The context is already picked.  Composing, mu4e would ask for one
@@ -1534,8 +1914,7 @@ failure after composing, discard the draft."
             (kill-buffer reply-buffer))
           (when (buffer-live-p draft)
             (with-current-buffer draft
-              (mu4e-autotask--discard-draft))))))
-    organizer))
+              (mu4e-autotask--discard-draft))))))))
 
 (defun mu4e-autotask--icalendar-reply-context (msg)
   "Return the mu4e context a reply to MSG would be composed in, or nil.
@@ -1567,10 +1946,12 @@ context."
             handle (mu4e-personal-addresses 'no-regexp))))
       (unless (and event (gnus-icalendar-event-request-p event))
         (user-error "Not a calendar meeting request"))
+      (mu4e-autotask--icalendar-check-event handle event)
       ;; Capture the event fields as plain strings: HANDLE, and the EVENT
       ;; derived from it, belong to the enclosing macro, so the send success
       ;; function must not close over them.
-      (let* ((context (mu4e-autotask--icalendar-reply-context msg))
+      (let* ((organizer (mu4e-autotask--icalendar-organizer msg event handle))
+             (context (mu4e-autotask--icalendar-reply-context msg))
              (status (mu4e-autotask--icalendar-read-status))
              ;; SUMMARY is optional in RFC 5545.
              (title
@@ -1588,20 +1969,20 @@ context."
              (recording (and target-fn (not (eq status 'declined))))
              (refusal
               (and recording
-                   (or
-                    ;; org-gcal posts no recurrence, so it would record only
-                    ;; the first occurrence.
-                    (when (gnus-icalendar-event:recurring-p event)
-                      '(user-error
-                        "Cannot record a recurring event with org-gcal"))
-                    (when-let* ((reason
-                                 (mu4e-autotask--unsafe-text-refusal
-                                  title time location description)))
-                      (list 'user-error reason))
-                    (condition-case err
-                        (ignore (mu4e-autotask--require-org-gcal))
-                      (error
-                       err))))))
+                   (condition-case err
+                       (or
+                        ;; org-gcal posts no recurrence, so it would record only
+                        ;; the first occurrence.
+                        (when (mu4e-autotask--icalendar-recurring-p handle)
+                          '(user-error
+                            "Cannot record a recurring event with org-gcal"))
+                        (when-let* ((reason
+                                     (mu4e-autotask--unsafe-text-refusal
+                                      title time location description)))
+                          (list 'user-error reason))
+                        (ignore (mu4e-autotask--require-org-gcal)))
+                     (error
+                      err)))))
         ;; An RSVP must not go out only for the recording to fail.  But the
         ;; target function may decline this message (returning nil), in which
         ;; case nothing would be recorded.  Signaling an error rather than
@@ -1614,8 +1995,9 @@ context."
         ;; context.
         (when context
           (mu4e-context-switch nil (mu4e-context-name context)))
+        (mu4e-autotask--icalendar-compose-rsvp organizer handle event status)
         (mu4e-autotask-do-send-email
-         (mu4e-autotask--icalendar-compose-rsvp msg handle event status)
+         organizer
          (lambda ()
            ;; Resolve the target only after the send is confirmed: the target
            ;; function may have side effects, so a cancelled send must not run

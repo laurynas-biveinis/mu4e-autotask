@@ -583,6 +583,21 @@ record no other buffer there, such as a MIME handle's."
   (should-not
    (seq-some #'mu4e-autotask-test--rsvp-reply-buffer-p (buffer-list))))
 
+(defmacro mu4e-autotask-test--should-refuse (reason &rest body)
+  "Assert BODY signals a `user-error' for REASON and sends or leaves no RSVP.
+Call it inside `mu4e-autotask-test--with-rsvp'."
+  (declare (indent 1) (debug t))
+  `(progn
+     (should
+      (equal
+       (should-error
+        (progn
+          ,@body)
+        :type 'user-error)
+       (list 'user-error ,reason)))
+     (should-not mu4e-autotask-test--sent)
+     (mu4e-autotask-test--should-leave-no-rsvp-buffers)))
+
 (defconst mu4e-autotask-test--recorded-event-re
   (concat
    "\\`\\* Team meeting\n"
@@ -1761,21 +1776,27 @@ invalid, so the flow must error rather than compose a broken reply."
         (should (string-match-p "^DTEND:20260611T153000Z$" reply))
         (should-not (string-match-p "^DURATION[;:]" reply))))))
 
-(ert-deftest mu4e-autotask-test-icalendar-unterminated-alarm ()
-  "Do not search past END:VEVENT for a missing alarm delimiter."
-  (skip-unless (not (featurep 'icalendar-parser)))
-  (mu4e-autotask-test--with-rsvp
-    (let ((msg
-           (mu4e-autotask-test--alarm-msg
-            "BEGIN:VALARM" "END:VEVENT\nEND:VALARM")))
-      (should
-       (equal
-        (should-error
-         (mu4e-autotask-test--accept-recording-content msg)
-         :type 'user-error)
-        '(user-error "Unterminated VALARM in calendar invitation")))
-      (should-not mu4e-autotask-test--sent)
-      (mu4e-autotask-test--should-leave-no-rsvp-buffers))))
+(ert-deftest mu4e-autotask-test-icalendar-malformed-alarm ()
+  "An invitation with an alarm without a readable begin or end is refused.
+Do not take the end of another event or alarm for a missing one."
+  (pcase-dolist (`(,begin ,endings)
+                 '(("BEGIN:VALARM" "END:VEVENT\nEND:VALARM")
+                   ("BEGIN:VALARM"
+                    "BEGIN:VALARM
+ACTION:DISPLAY
+DESCRIPTION:Reminder
+TRIGGER:-PT5M
+END:VALARM
+END:VEVENT")
+                   ("BEGIN:VALARM " "END:VALARM\nEND:VEVENT")
+                   (" BEGIN:VALARM" "END:VALARM\nEND:VEVENT")
+                   ("BEGIN:VALARM " "END:VALARM \nEND:VEVENT")))
+    (ert-info
+     ((format "%S %S" begin endings))
+     (mu4e-autotask-test--with-rsvp
+       (mu4e-autotask-test--should-refuse-to-prompt
+        (mu4e-autotask-test--alarm-msg begin endings)
+        "Malformed VALARM in calendar invitation")))))
 
 (ert-deftest mu4e-autotask-test-icalendar-accept-sends-reply-to-organizer ()
   "Accepting an invitation composes an iTIP REPLY to the organizer and sends."
@@ -1832,6 +1853,36 @@ Skipped once org-gcal is loaded, as `require' would then not load the fake."
   '(("Recurring"
      ("Cannot record a recurring event with org-gcal")
      mu4e-autotask-test--recurring-msg)
+    ("Recurring by a rule cut short"
+     ("Calendar invitation has a line cut short")
+     mu4e-autotask-test--transformed-msg
+     "^DTEND:.*\n"
+     "\\&RRULE:FREQ=MONTHLY;BYDAY=MO,TU,WE,TH,FR;BY\nSETPOS=1\n")
+    ("Recurring by a date"
+     ("Cannot record a recurring event with org-gcal")
+     mu4e-autotask-test--transformed-msg
+     "^DTEND:.*\n"
+     "\\&RDATE:20260618T150000Z\n")
+    ("Recurring from an occurrence on"
+     ("Cannot record a recurring event with org-gcal")
+     mu4e-autotask-test--transformed-msg
+     "^ORGANIZER:.*"
+     "\\&\nRECURRENCE-ID;RANGE=THISANDFUTURE:20260611T150000Z")
+    ("Recurring by a rule that Emacs 31 drops"
+     ("Cannot record a recurring event with org-gcal")
+     mu4e-autotask-test--transformed-msg
+     "^DTEND:.*\n"
+     "\\&RRULE:FREQ=WEEKLY;COUNT=10;\n")
+    ("Recurring by a rule that Emacs 29 and 30 drop"
+     ("Cannot record a recurring event with org-gcal")
+     mu4e-autotask-test--transformed-msg
+     "^ORGANIZER:.*"
+     "\\&\nrrule:FREQ=WEEKLY")
+    ("Recurring by a rule that all versions drop"
+     ("Cannot record a recurring event with org-gcal")
+     mu4e-autotask-test--transformed-msg
+     "^DTEND:.*\n"
+     "\\&RRULE :FREQ=WEEKLY\n")
     ("File-setting text"
      ("Event text must not set file-wide settings: %S" "#+ARCHIVE: /tmp/x::")
      mu4e-autotask-test--request-msg
@@ -2790,6 +2841,687 @@ Only one that an org-capture is open in refuses it."
      (string-prefix-p
       "* Existing\n* Team meeting\n" mu4e-autotask-test--posted))))
 
+(defun mu4e-autotask-test--should-reply-to (address line)
+  "Assert the RSVP goes to ADDRESS if LINE replaces the ORGANIZER property."
+  (ert-info
+   (line)
+   (mu4e-autotask-test--with-rsvp
+     (mu4e-autotask-test--accept-recording-content
+      (mu4e-autotask-test--transformed-msg "^ORGANIZER.*" line))
+     (should mu4e-autotask-test--sent)
+     (should (equal mu4e-autotask-test--draft-to address)))))
+
+(ert-deftest mu4e-autotask-test-icalendar-empty-organizer-uses-from ()
+  "An ORGANIZER property that names nobody is like a missing one."
+  (mu4e-autotask-test--should-reply-to "org@example.com" "ORGANIZER:")
+  (mu4e-autotask-test--should-reply-to "org@example.com" "ORGANIZER:MAILTO:"))
+
+(defun mu4e-autotask-test--should-refuse-to-prompt (msg reason)
+  "Assert the invitation MSG is refused for REASON before the prompt.
+Call it inside `mu4e-autotask-test--with-rsvp', where MSG is made."
+  (mu4e-autotask-test--should-refuse reason
+    (mu4e-autotask-test--accept-recording-content msg))
+  (should-not mu4e-autotask-test--prompted))
+
+(defun mu4e-autotask-test--should-refuse-to-reply (regexp rep reason)
+  "Assert no RSVP goes out, for REASON, if REP replaces iCalendar REGEXP."
+  (ert-info
+   (rep)
+   (mu4e-autotask-test--with-rsvp
+     (let ((msg (mu4e-autotask-test--transformed-msg regexp rep)))
+       (mu4e-autotask-test--should-refuse reason
+         (mu4e-autotask-test--accept-recording-content msg))))))
+
+(ert-deftest mu4e-autotask-test-icalendar-unreadable-organizer ()
+  "An RSVP never goes to another address than the organizer's.
+The parsers drop the organizer, take another part of the text for it, or leave
+it as something else than an email address."
+  (dolist (lines
+           `("ORGANIZER;CN=Boss:mailto:"
+             "ORGANIZER;CN=Boss:"
+             "ORGANIZER;SENT-BY=\"mailto:assistant@example.com\":"
+             "ORGANIZER:mailto:boss@example.com\nORGANIZER:mailto:x@example.com"
+             "ORGANIZER :mailto:boss@example.com"
+             "ORGANIZER:mailto:boss@example.com "
+             "ORGANIZER;FOO:mailto:boss@example.com\nCONTACT;LANGUAGE=en:Boss"
+             "ORGANIZER;SENT-BY=\"mailto:assistant@example.com\""
+             "ORGANIZER:mailto:<boss@example.com>"
+             "ORGANIZER:mailto:boss%2Bcal@example.com"
+             "ORGANIZER:mailto:boss@example.com?subject=RSVP"
+             "ORGANIZER:mailto:boss@example.com,other@example.com"
+             "ORGANIZER:urn:uuid:01234567-89ab-cdef-0123-456789abcdef"
+             "ORGANIZER:sip:boss@example.com"
+             "ORGANIZER:boss@example.com"
+             "ORGANIZER:mailto:'boss@example.com'"
+             "ORGANIZER:mailto:boss@example.com(Boss)"
+             "ORGANIZER:mailto://boss@example.com"
+             "ORGANIZER: mailto:boss@example.com"
+             "ORGANIZER :mailto:boss@example.com:"
+             "ORGANIZER:mailto:boss@example.com,mailto:other@example.com"
+             "ORGANIZER:boss@example.com;mailto:other@example.com"
+             "ORGANIZER;SENT-BY=mailto:assistant@example.com"
+             "ORGANIZER;CN=Boss:mailto:boss@example.com;x=y:mailto:\
+other@example.com"
+             "ORGANIZER;CN=Boss:mailto:boss@example.com
+ ATTENDEE:mailto:other@example.com"
+             "ORGANIZER;CN=\"Boss:mailto:boss@example.com
+ ATTENDEE;CN=\"Me\":mailto:other@example.com"
+             "ORGANIZER;EMAIL=boss@example.com:mailto:"
+             "ORGANIZER;EMAIL =boss@example.com;CN=Boss:mailto:"
+             "ORGANIZER;CN=Team:Sales:mailto:boss@example.com"
+             ,@(unless (featurep 'icalendar-parser)
+                 '("organizer:mailto:boss@example.com"
+                   "COMMENT;FOO:hello
+ORGANIZER:mailto:boss@example.com
+CONTACT;LANGUAGE=en:Boss"))))
+    (mu4e-autotask-test--should-refuse-to-reply
+     "^ORGANIZER.*" lines "Cannot read who organizes the meeting")))
+
+(ert-deftest mu4e-autotask-test-icalendar-readable-organizer ()
+  "An RSVP goes to an organizer whose line is unusual but readable."
+  (pcase-dolist (`(,line ,organizer)
+                 '(("ORGANIZER:mailto:o'brien@example.com"
+                    "o'brien@example.com")
+                   ("ORGANIZER:mailto:boss+cal=x@my_host.example.com"
+                    "boss+cal=x@my_host.example.com")
+                   ("ORGANIZER;CN=Boss:\n mailto:boss@example.com"
+                    "boss@example.com")
+                   ("ORGANIZER;CN=Boss:mailto:boss@example.com\nX-FOO_BAR:1"
+                    "boss@example.com")
+                   ("ORGANIZER;CN=Boss:mailto:boss@example.com\n"
+                    "boss@example.com")
+                   ("ORGANIZER;CN=6\" pipe:mailto:boss@example.com"
+                    "boss@example.com")
+                   (
+                    "ORGANIZER;SENT-BY=\"mailto:a@example.com\":mailto:\
+boss@example.com"
+                    "boss@example.com")))
+    (mu4e-autotask-test--should-reply-to organizer line)))
+
+(ert-deftest mu4e-autotask-test-icalendar-cut-line ()
+  "A property whose continuation line lost its leading blank is refused.
+That is before the prompt, as it does not take the reply."
+  (pcase-dolist (`(,regexp ,rep)
+                 '(("^ORGANIZER.*"
+                    "ORGANIZER;CN=Boss:mailto:boss@exam\nple.com")
+                   ("^ORGANIZER.*"
+                    "ORGANIZER;CN=Boss:mailto:\nboss@example.com")
+                   ("^ORGANIZER.*"
+                    "ORGANIZER;CN=Boss:\nmailto:boss@example.com")
+                   ("^ORGANIZER.*" "\\&\nRECURRENCE-ID:20260611T150000\nZ")
+                   ("^ORGANIZER.*" "\\&\nRECURRENCE-ID:20260611T150000\nZ ")
+                   ("^ORGANIZER.*"
+                    "\\&\nRECURRENCE-ID;TZID=\"(UTC-06:00) Cent
+ral Time (US & Canada)\":20260611T120000")
+                   ("^UID:.*" "UID:Weekly sync 2026\nroom four")
+                   ("^ORGANIZER.*"
+                    "ORGANIZER;CN=Boss:mailto:boss@exam\n\nple.com")
+                   ("^ORGANIZER.*"
+                    "ORGANIZER;CN=Boss:\n\nmailto:boss@example.com")
+                   ("^UID:.*"
+                    "UID:040000008200E00074C5B7101A82E008\n00000000A0B1C2D3")))
+    (ert-info
+     (rep)
+     (mu4e-autotask-test--with-rsvp
+       (mu4e-autotask-test--should-refuse-to-prompt
+        (mu4e-autotask-test--transformed-msg regexp rep)
+        "Calendar invitation has a line cut short")))))
+
+(ert-deftest mu4e-autotask-test-icalendar-malformed-occurrence ()
+  "An occurrence that is not one date or time is refused before the prompt."
+  (dolist (line
+           '("RECURRENCE-ID:"
+             "RECURRENCE-ID:20260611T150000Z\nRECURRENCE-ID:20260618T150000Z"
+             "RECURRENCE-ID:20260230T150000Z"
+             "RECURRENCE-ID;VALUE=DATE:20261301"
+             "RECURRENCE-ID:20260611T240000Z"
+             "RECURRENCE-ID:20260611T156000Z"
+             "RECURRENCE-ID:20260611T150061Z"
+             "RECURRENCE-ID:2026-06-11T15:00:00Z"
+             "RECURRENCE-ID:20260611T150000Z "
+             "RECURRENCE-ID:20260611T150000z"
+             "RECURRENCE-ID;TZID=Test/Big\nZone:20260611T120000"))
+    (ert-info
+     (line)
+     (mu4e-autotask-test--with-rsvp
+       (mu4e-autotask-test--should-refuse-to-prompt
+        (mu4e-autotask-test--transformed-msg
+         "^ORGANIZER.*" (concat "\\&\n" line))
+        "Cannot read which occurrence the invitation is for")))))
+
+(ert-deftest mu4e-autotask-test-icalendar-unreadable-occurrence ()
+  "An RSVP to one occurrence never answers another or the whole series."
+  (dolist (line
+           `("RECURRENCE-ID :20260611T150000Z"
+             ,@(if (featurep 'icalendar-parser)
+                   '("RECURRENCE-ID;FOO:20260611T150000Z"
+                     "RECURRENCE-ID;TZID=\"Test/Zone\":20260611T110000"
+                     "RECURRENCE-ID;RANGE=THISANDPRIOR:20260611T150000Z")
+                 '("recurrence-id:20260611T150000Z"))))
+    (mu4e-autotask-test--should-refuse-to-reply
+     "^ORGANIZER.*"
+     (concat "\\&\n" line)
+     "Cannot read which occurrence the invitation is for")))
+
+(defvar icalendar-pre-parsing-hook)
+(defvar icalendar-pre-unfolding-hook)
+
+(ert-deftest mu4e-autotask-test-icalendar-corrected-by-hooks ()
+  "An invitation that the user's Emacs 31 hooks correct is not refused.
+The parser runs the pre-unfolding one for the event only if a line is folded,
+hence the fold in CN."
+  (skip-unless (featurep 'icalendar-parser))
+  (let ((icalendar-pre-parsing-hook
+         '(icalendar-fix-missing-mailtos icalendar-fix-hyphenated-dates))
+        (icalendar-pre-unfolding-hook
+         (list
+          (lambda ()
+            (goto-char (point-min))
+            (while (search-forward "\nple.com" nil t)
+              (replace-match "\n ple.com"))))))
+    (pcase-dolist (`(,organizer ,regexp ,rep ,reply-regexp)
+                   '(("boss@example.com"
+                      "^ORGANIZER.*"
+                      "ORGANIZER;CN=Boss:boss@example.com"
+                      "^ORGANIZER.*:mailto:boss@example\\.com$")
+                     ("boss@example.com"
+                      "^ORGANIZER.*"
+                      "ORGANIZER;CN=\n Boss:mailto:boss@exam\nple.com"
+                      "^ORGANIZER.*:mailto:boss@example\\.com$")
+                     ("org@example.com"
+                      "^ATTENDEE.*"
+                      "ATTENDEE;PARTSTAT=NEEDS-ACTION;CN=Me:me@example.com"
+                      "^ATTENDEE.*PARTSTAT=ACCEPTED.*:mailto:me@example\\.com$")
+                     ("org@example.com"
+                      "^ORGANIZER.*"
+                      "\\&\nRECURRENCE-ID:2026-06-11T150000Z"
+                      "^RECURRENCE-ID:20260611T150000Z$")))
+      (ert-info
+       (rep)
+       (mu4e-autotask-test--with-rsvp
+         (mu4e-autotask-test--accept-recording-content
+          (mu4e-autotask-test--transformed-msg regexp rep))
+         (should (equal mu4e-autotask-test--draft-to organizer))
+         (should
+          (string-match-p
+           reply-regexp (mu4e-autotask-test--unfolded-reply))))))))
+
+(ert-deftest mu4e-autotask-test-icalendar-hooks-not-run-before-emacs-31 ()
+  "An RSVP on Emacs 29 and 30 does not run the hooks of the Emacs 31 parser.
+An init file shared with Emacs 31 may put functions there that they lack."
+  (skip-unless (not (featurep 'icalendar-parser)))
+  (let ((icalendar-pre-parsing-hook '(icalendar-fix-missing-mailtos))
+        (icalendar-pre-unfolding-hook '(icalendar-fix-line-endings)))
+    (mu4e-autotask-test--with-rsvp
+      (mu4e-autotask-test--accept-recording-content
+       (mu4e-autotask-test--request-msg))
+      (should mu4e-autotask-test--sent))))
+
+(ert-deftest mu4e-autotask-test-icalendar-unreadable-uid ()
+  "An RSVP that could not name its event is refused before the prompt."
+  (dolist (line
+           `(""
+             "UID:\n"
+             "UID: \n"
+             "UID :test-uid-1\n"
+             "UID:test-uid-1\nUID:other\n"
+             "UID;X-FOO=ba\nr:test-uid-1\n"
+             "UID;X-FOO=\"b:a\nr:test-uid-1\n"
+             ,@(unless (featurep 'icalendar-parser)
+                 '("uid:test-uid-1\n"))))
+    (ert-info
+     (line)
+     (mu4e-autotask-test--with-rsvp
+       (mu4e-autotask-test--should-refuse-to-prompt
+        (mu4e-autotask-test--transformed-msg "^UID:.*\n" line)
+        "Cannot read which event the invitation is for")))))
+
+(ert-deftest mu4e-autotask-test-icalendar-misread-uid ()
+  "An RSVP never names another event than the invitation."
+  (skip-unless (featurep 'icalendar-parser))
+  (dolist (line
+           '("UID:CORP\\\\\\\\nick-1"
+             "UID:team\t42"
+             "UID;X-FOO=bar:abc;def=ghi:jkl"))
+    (mu4e-autotask-test--should-refuse-to-reply
+     "^UID:.*" line "Cannot read which event the invitation is for")))
+
+(ert-deftest mu4e-autotask-test-icalendar-nested-uid ()
+  "An RSVP names the event, not a component nested in it."
+  (dolist (lines
+           '("BEGIN:VLOCATION\nUID:room\nEND:VLOCATION\n\\&"
+             "\\&\nBEGIN:VRESOURCE\nUID:beamer\nEND:VRESOURCE"
+             "\\&
+BEGIN:PARTICIPANT
+UID:speaker
+BEGIN:VLOCATION
+UID:stage
+END:VLOCATION
+END:PARTICIPANT"))
+    (ert-info
+     (lines)
+     (mu4e-autotask-test--with-rsvp
+       (mu4e-autotask-test--accept-recording-content
+        (mu4e-autotask-test--transformed-msg "^UID:.*" lines))
+       (should mu4e-autotask-test--sent)
+       (should
+        (equal
+         (seq-filter
+          (lambda (line) (string-prefix-p "UID" line))
+          (split-string (mu4e-autotask-test--unfolded-reply) "\n"))
+         '("UID:test-uid-1")))))))
+
+(ert-deftest mu4e-autotask-test-icalendar-readable-uid ()
+  "An RSVP is sent if its UID differs from the invitation's only in form.
+Emacs 31 prints it without parameters and escaped, 29 and 30 copy it."
+  (pcase-dolist (`(,line ,printed)
+                 (let ((start
+                        (concat
+                         "UID:040000008200E00074C5B7101A82E008"
+                         (make-string 38 ?0)))
+                       (end (make-string 38 ?A)))
+                   `(("UID:a,b;c" "UID:a\\,b\\;c")
+                     ("UID;X-FOO=bar:test-uid-1" "UID:test-uid-1")
+                     (,(concat start "\n " end) ,(concat start end)))))
+    (ert-info
+     (line)
+     (mu4e-autotask-test--with-rsvp
+       (mu4e-autotask-test--accept-recording-content
+        (mu4e-autotask-test--transformed-msg "^UID:.*" line))
+       (should mu4e-autotask-test--sent)
+       (should
+        (member
+         (if (featurep 'icalendar-parser)
+             printed
+           (string-replace "\n " "" line))
+         (split-string (mu4e-autotask-test--unfolded-reply) "\n")))))))
+
+(ert-deftest mu4e-autotask-test-icalendar-keeps-occurrence ()
+  "An RSVP to one occurrence names it."
+  (dolist (line
+           '("RECURRENCE-ID:20260611T150000Z"
+             "RECURRENCE-ID;VALUE=DATE:20260611"
+             "RECURRENCE-ID;VALUE=DATE-TIME;TZID=Test/Zone:20260611T170000"))
+    (mu4e-autotask-test--with-rsvp
+      (mu4e-autotask-test--accept-recording-content
+       (mu4e-autotask-test--transformed-msg
+        "^BEGIN:VEVENT\\(?:\n.*\\)*?\nORGANIZER.*"
+        (concat
+         "BEGIN:VTIMEZONE
+TZID:Test/Zone
+BEGIN:STANDARD
+DTSTART:19700101T000000
+TZOFFSETFROM:+0200
+TZOFFSETTO:+0200
+END:STANDARD
+END:VTIMEZONE
+\\&
+"
+         line)))
+      (should mu4e-autotask-test--sent)
+      (should
+       (member
+        line (split-string (mu4e-autotask-test--unfolded-reply) "\n"))))))
+
+(defun mu4e-autotask-test--two-events-msg (first second)
+  "Return a fake REQUEST message with two events.
+FIRST and SECOND are plists of the :line that each has besides the fixture's
+and, unless as in the fixture, its :uid and :attendee line."
+  (mu4e-autotask-test--transformed-msg
+   (concat
+    "^BEGIN:VEVENT\n\\(\\(?:.*\n\\)*?\\)\\(ATTENDEE.*\\)\n"
+    "\\(\\(?:.*\n\\)*?\\)UID:\\(.*\\)\nEND:VEVENT\n")
+   (mapconcat (lambda (event)
+                (format "BEGIN:VEVENT\n%s\n\\1%s\n\\3UID:%s\nEND:VEVENT\n"
+                        (plist-get event :line)
+                        (or (plist-get event :attendee) "\\2")
+                        (or (plist-get event :uid) "\\4")))
+              (list first second)
+              "")))
+
+(ert-deftest mu4e-autotask-test-icalendar-several-events ()
+  "An RSVP that would answer only the first of several events is refused."
+  (pcase-dolist (`(,first ,second)
+                 '(((:line "RECURRENCE-ID:20260611T150000Z")
+                    (:line "RECURRENCE-ID:20260618T150000Z"))
+                   ((:line "RECURRENCE-ID:20260611T150000Z")
+                    (:line "RRULE:FREQ=WEEKLY"))
+                   ((:line "SEQUENCE:0") (:line "SEQUENCE:0"))
+                   ((:line "RRULE:FREQ=WEEKLY")
+                    (:line "SEQUENCE:0" :uid "test-uid-2"))))
+    (ert-info
+     ((format "%S %S" first second))
+     (mu4e-autotask-test--with-rsvp
+       (mu4e-autotask-test--should-refuse-to-prompt
+        (mu4e-autotask-test--two-events-msg first second)
+        "Cannot answer an invitation to several events at once")))))
+
+(ert-deftest mu4e-autotask-test-icalendar-malformed-event ()
+  "An invitation with an event without a readable begin or end is refused.
+It would hide that the RSVP answers only one of two events."
+  (dolist (delimiters
+           '(("BEGIN:VEVENT " "END:VEVENT" "BEGIN:VEVENT" "END:VEVENT")
+             ("BEGIN:VEVENT" "END:VEVENT " "BEGIN:VEVENT" "END:VEVENT")
+             ("BEGIN:VEVENT" "SEQUENCE:0" "BEGIN:VEVENT" "END:VEVENT")
+             ("BEGIN:VEVENT" "END:VEVENT" "BEGIN:VEVENT " "END:VEVENT")
+             ("BEGIN:VEVENT" "END:VEVENT" " BEGIN:VEVENT" "END:VEVENT")
+             ("BEGIN:VEVENT" "END:VEVENT" "BEGIN:VEVENT " "END:VEVENT ")
+             ("BEGIN:VEVENT" "END:VEVENT" "BEGIN: VEVENT" "END: VEVENT")))
+    (ert-info
+     ((format "%S" delimiters))
+     (mu4e-autotask-test--with-rsvp
+       (mu4e-autotask-test--should-refuse-to-prompt
+        (mu4e-autotask-test--transformed-msg
+         "^BEGIN:VEVENT\n\\(\\(?:.*\n\\)*?\\)END:VEVENT\n"
+         (apply #'format "%s\n\\1%s\n%s\n\\1%s\n" delimiters))
+        "Malformed VEVENT in calendar invitation")))))
+
+(ert-deftest mu4e-autotask-test-icalendar-series-with-modified-occurrence ()
+  "An invitation to a series is answered for the series."
+  (mu4e-autotask-test--with-rsvp
+    (mu4e-autotask-test--accept-recording-content
+     (mu4e-autotask-test--two-events-msg
+      '(:line "RRULE:FREQ=WEEKLY") '(:line "RECURRENCE-ID:20260618T150000Z")))
+    (should mu4e-autotask-test--sent)
+    (should-not
+     (string-match-p "^RECURRENCE-ID" (mu4e-autotask-test--unfolded-reply)))))
+
+(defun mu4e-autotask-test--accept-series (series occurrence)
+  "Accept an invitation to a series with a modified occurrence.
+SERIES and OCCURRENCE are the ATTENDEE lines of the events.  Decline to answer
+as alias@example.com, an address of the user's."
+  (let ((message-alternative-emails "alias@example\\.com"))
+    (mu4e-autotask-test--dispatch-rsvp
+     (mu4e-autotask-test--two-events-msg
+      (list :line "RRULE:FREQ=WEEKLY" :attendee series)
+      (list :line "RECURRENCE-ID:20260618T150000Z" :attendee occurrence))
+     #'mu4e-autotask-test--choose-accept
+     #'mu4e-autotask-test--send-recording-content
+     (lambda (prompt)
+       (not (string-prefix-p mu4e-autotask-test--from-question prompt))))))
+
+(ert-deftest mu4e-autotask-test-icalendar-listed-only-for-occurrence ()
+  "An RSVP does not answer a series for a user invited to an occurrence.
+Nor does it if the user declines to answer as another address in the series."
+  (pcase-dolist (`(,series ,occurrence)
+                 '(("ATTENDEE:mailto:other@example.com"
+                    "ATTENDEE:mailto:me@example.com")
+                   ("ATTENDEE:mailto:alias@example.com"
+                    "ATTENDEE:mailto:me@example.com")
+                   ("ATTENDEE;CN=6\" A:mailto:other@example.com"
+                    "ATTENDEE;CN=6\" B:mailto:me@example.com")
+                   ("ATTENDEE;EMAIL=other@example.com:mailto:t-1@example.com"
+                    "ATTENDEE;EMAIL=me@example.com:mailto:t-1@example.com")
+                   ("ATTENDEE:mailto:other@example.com"
+                    "ATTENDEE:mailto:me@exam\nple.com")))
+    (ert-info
+     ((concat series " " occurrence))
+     (mu4e-autotask-test--with-rsvp
+       (mu4e-autotask-test--should-refuse
+           "Cannot answer an invitation to several events at once"
+         (mu4e-autotask-test--accept-series series occurrence))))))
+
+(ert-deftest mu4e-autotask-test-icalendar-unlisted-in-modified-series ()
+  "An invitation to a series is answered if no occurrence may list the user.
+That includes an address that the user declined to answer as for the series."
+  (pcase-dolist (`(,series ,occurrence)
+                 '(("ATTENDEE:mailto:list@example.com"
+                    "ATTENDEE;PARTSTAT=TENTATIVE:mailto:list@example.com")
+                   ("ATTENDEE:mailto:list@example.com"
+                    "ATTENDEE:mailto:list@example.com
+ATTENDEE;CN=Carol:mailto:carol@example.com
+ATTENDEE;CN=Room 5:https://example.com/room5
+ATTENDEE;CN=Room 6:sip:alias@example.com
+ATTENDEE;CN=Room 7:mailto:")
+                   ("ATTENDEE:mailto:list@example.com"
+                    "ATTENDEE;CN=6\" list:mailto:list@example.com")
+                   ("ATTENDEE:mailto:alias@example.com"
+                    "ATTENDEE:mailto:alias@example.com")))
+    (ert-info
+     ((concat series " " occurrence))
+     (mu4e-autotask-test--with-rsvp
+       (mu4e-autotask-test--accept-series series occurrence)
+       (should
+        (member
+         '("Test User" . "me@example.com")
+         (mu4e-autotask-test--accepted-attendees
+          (mu4e-autotask-test--unfolded-reply))))))))
+
+(ert-deftest mu4e-autotask-test-icalendar-misspelled-range ()
+  "An event that recurs from an occurrence on by a malformed RANGE is refused."
+  (mu4e-autotask-test--with-rsvp
+    (mu4e-autotask-test--should-refuse-recording
+     (mu4e-autotask-test--transformed-msg
+      "^ORGANIZER:.*"
+      (concat
+       "\\&\nRECURRENCE-ID;RANGE =THISANDFUTURE;VALUE=DATE-TIME:"
+       "20260611T150000Z"))
+     '(user-error "Cannot record a recurring event with org-gcal"))))
+
+(ert-deftest mu4e-autotask-test-icalendar-reply-without-answer ()
+  "An RSVP that would lack the answer or the user's address is refused."
+  (dolist
+      (lines
+       (if (featurep 'icalendar-parser)
+           '("ATTENDEE;CN=Me:mailto:me@example.com"
+             "ATTENDEE;PARTSTAT=\"NEEDS-ACTION\";CN=Me:mailto:me@example.com"
+             "ATTENDEE;PARTSTAT=X-FOO;CN=Me:mailto:me@example.com"
+             "ATTENDEE;CN=Me:mailto:me@example.com
+ATTENDEE;PARTSTAT=ACCEPTED;CN=Other:mailto:other@example.com")
+         '("ATTENDEE;CN=Me;PARTSTAT=NEEDS-ACTION:mailto:me@example.com")))
+    (mu4e-autotask-test--should-refuse-to-reply
+     "^ATTENDEE.*" lines "Cannot put your answer into the RSVP")))
+
+(ert-deftest mu4e-autotask-test-icalendar-keeps-rewritten-occurrence ()
+  "An RSVP is sent if Emacs 31 only prints its occurrence differently."
+  (skip-unless (featurep 'icalendar-parser))
+  (pcase-dolist (`(,line ,printed)
+                 '(("recurrence-id:20260611t150000Z"
+                    "RECURRENCE-ID:20260611T150000Z")
+                   ("RECURRENCE-ID;X-FOO=\"bar\":20260611T150000Z"
+                    "RECURRENCE-ID;X-FOO=bar:20260611T150000Z")))
+    (ert-info
+     (line)
+     (mu4e-autotask-test--with-rsvp
+       (mu4e-autotask-test--accept-recording-content
+        (mu4e-autotask-test--transformed-msg
+         "^ORGANIZER.*" (concat "\\&\n" line)))
+       (should mu4e-autotask-test--sent)
+       (should
+        (member
+         printed (split-string (mu4e-autotask-test--unfolded-reply) "\n")))))))
+
+(defun mu4e-autotask-test--unreadable-attendees ()
+  "Return lines of an attendee who may be the user without a readable address."
+  `("ATTENDEE ;CN=Other:mailto:other@example.com"
+    "ATTENDEE;CN=Other:mailto:other@example.com "
+    "ATTENDEE;FOO:mailto:other@example.com\nCONTACT;LANGUAGE=en:me@example.com"
+    "ATTENDEE;CN=Other:mailto: other@example.com"
+    "ATTENDEE;CN=Other:mailto:<other@example.com>"
+    "ATTENDEE;CN=Other:mailto:other%2Btag@example.com"
+    "ATTENDEE;CN=Other:mailto:other@example.com,me@example.com"
+    "ATTENDEE;CN=Other:mailto:other@example.com;me@example.com"
+    "ATTENDEE;CN=Other:mailto:other@example.com,mailto:me@example.com"
+    "ATTENDEE;CN=Other:mailto:me@example.com,mailto:other@example.com"
+    "ATTENDEE;CN=Other:mailto:'me@example.com'"
+    "ATTENDEE;CN=Other:mailto:me@example.com(Me)"
+    "ATTENDEE;CN=Other:mailto://me@example.com"
+    "ATTENDEE;CN=Other:mailto:me"
+    "ATTENDEE;CN=Other:mailto:other@example.com:"
+    "ATTENDEE;CN=Team:Other:other@example.com"
+    "ATTENDEE;CN=Other:other@example.com"
+    "ATTENDEE;CN=Me:me@example.com"
+    "ATTENDEE;CN=Me:mailto:me@exam\nple.com"
+    "ATTENDEE;CN=Me:mail\nto:me@example.com"
+    "ATTENDEE;CN=Me:\nmailto:me@example.com"
+    "ATTENDEE;EMAIL=me@example.com:mailto:token-1234@example.com"
+    "ATTENDEE;EMAIL=\"me@example.com\";CN=Me:urn:uuid:01234567-89ab"
+    "ATTENDEE;EMAIL=me@example.com;CN=Me:sip:me@example.com"
+    "ATTENDEE;CN=Other:mailto:me@example.com,mailto:tel:5"
+    "ATTENDEE;CN=Me:mailto:me@example.com;x=y:mailto:other@example.com"
+    "ATTENDEE;CN=Me:mailto:me@example.com;x=y:mailto:invalid:nomail"
+    "ATTENDEE;CN=Me:mailto:me@example.com\n ATTENDEE:mailto:other@example.com"
+    "ATTENDEE;EMAIL=me@example.com:mailto:"
+    "ATTENDEE;EMAIL=\"mailto:me@example.com\":mailto:token-1234@example.com"
+    "ATTENDEE;EMAIL=Me <me@example.com>:mailto:token-1234@example.com"
+    "ATTENDEE;EMAIL=other@example.com,me@example.com:mailto:t-1@example.com"
+    "ATTENDEE;EMAIL=\"me@example.com:mailto:token-1234@example.com"
+    "ATTENDEE;EMAIL =me@example.com;CN=Me:mailto:token-1234@example.com"
+    "ATTENDEE;EMAIL=o@example.com;EMAIL=me@example.com:mailto:t-1@example.com"
+    "ATTENDEE;CN=Other:sip:other@example.com;me@example.com"
+    "ATTENDEE;CN=Room 5:https://example.com/room5;me@example.com"
+    "ATTENDEE;CN=Team:SIP:Other:mailto:me@example.com"
+    "ATTENDEE;CN=Me:http://me@example.com"
+    "ATTENDEE;CN=Me:smtp:/me@example.com"
+    "ATTENDEE;CN=Me:mailto:mailto://me@example.com"
+    "ATTENDEE;CN=Team:Other:mailto:other@example.com"
+    ,@(unless (featurep 'icalendar-parser)
+        '("attendee;CN=Other:mailto:other@example.com"))))
+
+(ert-deftest mu4e-autotask-test-icalendar-unreadable-attendee ()
+  "An unreadable attendee may be the user, unless From is listed readably."
+  (dolist (lines (mu4e-autotask-test--unreadable-attendees))
+    (mu4e-autotask-test--should-refuse-to-reply
+     "^ATTENDEE.*" lines "Cannot read whether the invitation lists you")
+    (ert-info
+     (lines)
+     (mu4e-autotask-test--with-rsvp
+       (mu4e-autotask-test--accept-recording-content
+        (mu4e-autotask-test--transformed-msg
+         "^ATTENDEE.*" (concat "\\&\n" lines)))
+       (should mu4e-autotask-test--sent)
+       (should
+        (equal
+         (mu4e-autotask-test--accepted-attendees
+          (mu4e-autotask-test--unfolded-reply))
+         '(("Me" . "me@example.com"))))))))
+
+(defun mu4e-autotask-test--accept-listed-as-jo (lines agree)
+  "Accept an invitation listing jo@example.com, an address of the user's.
+LINES are its other attendees.  AGREE answers whether to send From that
+address."
+  (let ((message-alternative-emails "\\`jo@example\\.com\\'"))
+    (mu4e-autotask-test--dispatch-rsvp
+     (mu4e-autotask-test--transformed-msg
+      "^ATTENDEE.*"
+      (concat
+       "ATTENDEE;PARTSTAT=NEEDS-ACTION;CN=Jo:mailto:jo@example.com\n" lines))
+     #'mu4e-autotask-test--choose-accept
+     #'mu4e-autotask-test--send-recording-content
+     (lambda (prompt)
+       (or (not (string-prefix-p mu4e-autotask-test--from-question prompt))
+           agree)))))
+
+(ert-deftest mu4e-autotask-test-icalendar-unreadable-attendee-other-listed ()
+  "Declining to answer as a listed address does not hide an unreadable one.
+Agreeing answers as the listed address."
+  (dolist (lines (mu4e-autotask-test--unreadable-attendees))
+    (ert-info
+     (lines)
+     (mu4e-autotask-test--with-rsvp
+       (mu4e-autotask-test--should-refuse
+           "Cannot read whether the invitation lists you"
+         (mu4e-autotask-test--accept-listed-as-jo lines nil)))
+     (mu4e-autotask-test--with-rsvp
+       (mu4e-autotask-test--accept-listed-as-jo lines t)
+       (should
+        (equal
+         (mu4e-autotask-test--accepted-attendees
+          (mu4e-autotask-test--unfolded-reply))
+         '(("Jo" . "jo@example.com"))))))))
+
+(ert-deftest mu4e-autotask-test-icalendar-unreadable-address-not-offered ()
+  "The RSVP does not offer to answer as something else than one address.
+A regexp for the user's addresses may match it."
+  (dolist (address
+           '("<jo@example.com>"
+             "jo%2Btag@example.com"
+             "list@example.com,jo@example.com"
+             "list@example.com;jo@example.com"
+             "list@example.com,mailto:jo@example.com"
+             "'jo@example.com'"
+             "jo@example.com(Jo)"))
+    (ert-info
+     (address)
+     (mu4e-autotask-test--with-rsvp
+       (let ((message-alternative-emails "jo.*@example\\.com"))
+         (mu4e-autotask-test--should-refuse
+             "Cannot read whether the invitation lists you"
+           (mu4e-autotask-test--accept-recording-content
+            (mu4e-autotask-test--transformed-msg
+             "^ATTENDEE.*" (concat "ATTENDEE;CN=Jo:mailto:" address)))))))))
+
+(ert-deftest mu4e-autotask-test-icalendar-unlisted-with-nameless-attendee ()
+  "An attendee without an email address, or an alarm's, is not the user.
+The RSVP does not offer to answer as such an address either."
+  (dolist
+      (lines
+       '("ATTENDEE:"
+         "ATTENDEE;CN=Room 5:mailto:"
+         "ATTENDEE;CN=Room 5:invalid:nomail"
+         "ATTENDEE;CN=Room 5:mailto:invalid:nomail"
+         "ATTENDEE;CN=Room 5:sip:jo@example.com"
+         "ATTENDEE;CN=Room 5:https://example.com/rooms/room5@example.com"
+         "ATTENDEE;CN=Room 5:https://example.com:8443/room5"
+         "ATTENDEE;EMAIL=room5@example.com:mailto:token-1234@example.com"
+         "ATTENDEE;EMAIL=\"room5@example.com\":mailto:token-1234@example.com"
+         "ATTENDEE;CN=Room 5:urn:uuid:01234567-89ab-cdef-0123-456789abcdef"
+         "BEGIN:VALARM
+ACTION:EMAIL
+ATTENDEE:mailto:other@example.com
+DESCRIPTION:Reminder
+SUMMARY:Reminder
+TRIGGER:-PT15M
+END:VALARM"))
+    (ert-info
+     (lines)
+     (mu4e-autotask-test--with-rsvp
+       (let ((message-alternative-emails "jo.*@example\\.com"))
+         (mu4e-autotask-test--accept-recording-content
+          (mu4e-autotask-test--transformed-msg
+           "^ATTENDEE.*\n\\(UID.*\\)"
+           (concat "ATTENDEE;CN=List:mailto:list@example.com\n\\1\n" lines))))
+       (should
+        (equal
+         (mu4e-autotask-test--accepted-attendees
+          (mu4e-autotask-test--unfolded-reply))
+         '(("Test User" . "me@example.com"))))))))
+
+(ert-deftest mu4e-autotask-test-icalendar-declined-alias-with-email ()
+  "An EMAIL parameter that repeats the address does not make it unreadable."
+  (mu4e-autotask-test--with-rsvp
+    (mu4e-autotask-test--accept-listed-as-jo
+     "ATTENDEE;EMAIL=jo@example.com:mailto:jo@example.com" nil)
+    (should
+     (equal
+      (mu4e-autotask-test--accepted-attendees
+       (mu4e-autotask-test--unfolded-reply))
+      '(("Test User" . "me@example.com"))))))
+
+(ert-deftest mu4e-autotask-test-icalendar-many-attendees-promptly ()
+  "Finding the user among many attendees takes linear time."
+  (dolist (own '("" "ATTENDEE;CN=Me:mailto:me@example.com\n"))
+    (ert-info
+     (own)
+     (mu4e-autotask-test--with-rsvp
+       (let ((msg
+              (mu4e-autotask-test--transformed-msg
+               "^ATTENDEE.*\n"
+               (concat
+                (mapconcat
+                 (lambda (n) (format "ATTENDEE:mailto:a%d@example.com\n" n))
+                 (number-sequence 1 8000))
+                own))))
+         (mu4e-autotask--with-mime-handle
+          (handle msg "text/calendar")
+          (with-temp-buffer
+            (insert "From: Me <me@example.com>\n" mail-header-separator "\n")
+            (mu4e-autotask-test--promptly
+              (should
+               (equal
+                (mu4e-autotask--icalendar-reply-from handle)
+                '("me@example.com" . "Me")))))))))))
+
 (ert-deftest mu4e-autotask-test-icalendar-no-organizer-uses-reply-to ()
   "Without an ORGANIZER property, the RSVP goes to the message's Reply-To."
   (mu4e-autotask-test--with-rsvp
@@ -2821,9 +3553,12 @@ directly."
        (let ((event
               (gnus-icalendar-event-from-handle
                handle (mu4e-personal-addresses 'no-regexp))))
-         (should-error
-          (mu4e-autotask--icalendar-organizer msg event)
-          :type 'user-error))))))
+         (should
+          (equal
+           (should-error
+            (mu4e-autotask--icalendar-organizer msg event handle)
+            :type 'user-error)
+           '(user-error "Cannot find the meeting organizer"))))))))
 
 (ert-deftest mu4e-autotask-test-icalendar-second-rsvp-keeps-pending-reply ()
   "A second RSVP must not clobber a pending draft's calendar payload.
@@ -4773,6 +5508,16 @@ It is refused before the prompt and without switching to that context."
       (should-not mu4e-autotask-test--prompted)
       (should (equal (mu4e-context-name (mu4e-context-current)) "A")))))
 
+(ert-deftest mu4e-autotask-test-icalendar-unreadable-organizer-keeps-context ()
+  "An unreadable organizer is refused before the prompt and context switch."
+  (mu4e-autotask-test--with-rsvp
+    (mu4e-autotask-test--with-rsvp-contexts 'ask "Name B"
+      (mu4e-autotask-test--should-refuse-to-prompt
+       (mu4e-autotask-test--transformed-msg
+        "^ORGANIZER.*" "ORGANIZER :mailto:boss@example.com")
+       "Cannot read who organizes the meeting")
+      (should (equal (mu4e-context-name (mu4e-context-current)) "A")))))
+
 (ert-deftest mu4e-autotask-test-icalendar-reply-context-name-kept ()
   "An RSVP is named by the variable `user-full-name' if its context sets none.
 The reply context sets none, or is current already, so switching to it sets
@@ -4938,6 +5683,22 @@ function, as `message-alternative-emails' may be."
                     "MAILTO:me@example\\.com"
                     "MAILTO:jome@example.com
 ATTENDEE;RSVP=TRUE;PARTSTAT=NEEDS-ACTION;CN=Me:MAILTO:me@example.com"
+                    nil
+                    ("Me" . "me@example.com"))
+                   ("Attendee with the user's address in another URI scheme"
+                    "MAILTO:me@example\\.com"
+                    "sip:me@example.com"
+                    nil
+                    ("Test User" . "me@example.com"))
+                   ("Listed after the user's address in another URI scheme"
+                    "CN=Me:MAILTO:me@example\\.com"
+                    "CN=Room 5:sip:me@example.com
+ATTENDEE;RSVP=TRUE;PARTSTAT=NEEDS-ACTION;CN=Me:MAILTO:me@example.com"
+                    nil
+                    ("Me" . "me@example.com"))
+                   ("Listed after a misread address ending in the user's"
+                    "^ATTENDEE.*"
+                    "ATTENDEE;CN=Team:Other:mailto:me@example.com\n\\&"
                     nil
                     ("Me" . "me@example.com"))
                    ("Attendee named as the user"

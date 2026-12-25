@@ -9,6 +9,21 @@ mu4e-autotask NEWS -- history of user-visible changes
     support, such as an encrypted or opaque-signed S/MIME part, now
     signals an error before the prompt, and no RSVP is sent.
 
+*** Invitations that Emacs cannot fully read are refused
+    Answering an invitation now signals an error if Emacs cannot read
+    its organizer, the event or occurrence it is for or whether it
+    lists you.  Before, the RSVP could go to the sender instead of the
+    organizer, name no event, answer the whole series or answer as a
+    new attendee.  An event that recurs on listed dates (RDATE) or by a
+    rule that Emacs cannot read is no longer recorded as a single event;
+    as for other recurring events, accepting it signals an error if
+    `mu4e-autotask-icalendar-event-target-function' returns a target.
+
+*** Invitations that Gnus cannot fully answer are refused
+    Answering an invitation now signals an error if the RSVP would
+    answer only one of several events in it or would lack your answer.
+    Before, such an RSVP was sent.
+
 *** `mu4e-autotask-when-body-matches' refuses messages with unsupported parts
     When the pattern does not match the message as stored, a message
     with a part this package does not support, such as an encrypted

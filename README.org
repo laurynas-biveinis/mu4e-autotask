@@ -89,9 +89,9 @@ while the reply is composed, such as =mu4e-compose-pre-hook=, see
 reply answers as the address it is sent From.  When the invitation does not list
 you, it names you by the From name, by default =user-full-name=.  That variable
 must be non-empty in the reply's context; the handler signals an error before
-the prompt otherwise.  It also signals an error before the prompt for an
-invitation with a part it cannot read, such as an encrypted or opaque-signed
-S/MIME one.
+the prompt otherwise.  It also signals an error instead of sending an RSVP for
+an invitation that it cannot read reliably, such as one with an encrypted or
+opaque-signed S/MIME part.
 
 To also record accepted and tentative invitations in a Google Calendar via
 [[https://github.com/kidd/org-gcal.el][org-gcal]], set =mu4e-autotask-icalendar-event-target-function= to a function
@@ -104,13 +104,12 @@ declared package dependency.  The event is recorded with
 after the invitation's =SUMMARY=, falling back to the message subject, or to
 =(no title)= if both are blank.  Declined invitations never create events.  If
 the function returns a target, an error is signaled and the RSVP is not sent
-when accepting, also tentatively, an invitation with a recurrence rule
-(=RRULE=), as org-gcal cannot create recurring events, or one whose title,
-location or description holds text that this helper refuses as unsafe, and when
-org-gcal is missing or fails to load.  Declining such invitations still sends
-the RSVP.  Any other refusal from the helper, such as for a malformed target or
-an Org capture into the file in progress, is shown as a warning after the RSVP
-has been sent.
+when accepting, also tentatively, an invitation to a recurring event, which
+org-gcal cannot create, or one whose title, location or description holds text
+that this helper refuses as unsafe, and when org-gcal is missing or fails to
+load.  Declining such invitations still sends the RSVP.  Any other refusal from
+the helper, such as for a malformed target or an Org capture into the file in
+progress, is shown as a warning after the RSVP has been sent.
 
 #+begin_src emacs-lisp
 (setq mu4e-autotask-icalendar-event-target-function
