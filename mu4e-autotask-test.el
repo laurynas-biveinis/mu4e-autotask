@@ -2992,7 +2992,8 @@ A blank location has only line breaks and blanks."
              "SUMMARY:Team meeting" (concat "SUMMARY:" title))
             #'mu4e-autotask-test--choose-accept
             #'mu4e-autotask-test--send-running-hooks))
-         (should-not (memq 'org-archived (ensure-list face)))
+         ;; An unescaped :ARCHIVE: would add `org-archived'.
+         (should (eq face 'org-level-1))
          (should (equal posted expected))
          (should (equal skips '(nil nil)))
          (dolist (key '(:todo-keyword :priority :commentedp :tags))
