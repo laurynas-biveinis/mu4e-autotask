@@ -62,6 +62,8 @@
 ;; is a macro that needs compile-time availability, so a deferred require
 ;; would buy nothing and complicate byte-compilation.
 (require 'gnus-icalendar)
+;; New in Emacs 31, whose iCalendar parser loads it only when first used.
+(require 'icalendar-recur nil t)
 (require 'gnus-art)
 (require 'org-element)
 (require 'mm-decode)
@@ -1363,8 +1365,25 @@ or missing, as the parsers would then take other lines for the component."
   "Whether Gnus reads invitations with the Emacs 31 iCalendar parser."
   ;; Expand to t on Emacs 31, to compile no call to the older parser, which it
   ;; declares obsolete.  Bytecode from an older Emacs must still choose at run
-  ;; time, as it may be loaded after an Emacs upgrade.
-  (or (fboundp 'icalendar-parse) '(fboundp 'icalendar-parse)))
+  ;; time, as it may be loaded after an Emacs upgrade.  Name each function, as
+  ;; package-lint reports calls to those that the file does not check for.
+  (let ((check
+         '(and (fboundp 'icalendar-parse)
+               (fboundp 'icalendar-ast-node-adopt-children)
+               (fboundp 'icalendar-ast-node-children-of)
+               (fboundp 'icalendar-ast-node-first-child-of)
+               (fboundp 'icalendar-ast-node-set-value)
+               (fboundp 'icalendar-ast-node-value)
+               (fboundp 'icalendar-make-ast-node)
+               (fboundp 'icalendar-make-value-node-of)
+               (fboundp 'icalendar-component-dtend)
+               (fboundp 'icalendar-component-dtstart)
+               (fboundp 'icalendar-date-time-variant)
+               (fboundp 'icalendar-date/time-add-duration)
+               (fboundp 'icalendar-date-to-date-time)
+               (fboundp 'icalendar-property-tzid)
+               (fboundp 'icalendar-recur-tz-for))))
+    (or (eval check t) check)))
 
 (defun mu4e-autotask--icalendar-text (handle)
   "Return the unfolded text of HANDLE's invitation without nested components.
@@ -1466,11 +1485,11 @@ something else, and so does a slash in front, which \"mailto://\" leaves."
   (string-match-p
    (rx
     string-start
-    (any alnum "!#$&*+=^_`{|}~.-")
-    (* (any alnum "!#$&'*+/=^_`{|}~.-"))
+    (in alnum "!#$&*+=^_`{|}~.-")
+    (* (in alnum "!#$&'*+/=^_`{|}~.-"))
     "@"
     alnum
-    (opt (* (any alnum "_.-")) alnum)
+    (opt (* (in alnum "_.-")) alnum)
     string-end)
    address))
 
@@ -1490,14 +1509,14 @@ on Emacs 29 and 30 with all that is before the last one."
        (string-match-p
         (rx
          string-start
-         (or (seq "sip" (opt "s") ":" (+ (not (any blank "<>\"%?,:;"))))
+         (or (seq "sip" (opt "s") ":" (+ (not (in blank "<>\"%?,:;"))))
              (seq
-              (any "a-z")
-              (* (any "a-z0-9+.-"))
+              (in "a-z")
+              (* (in "a-z0-9+.-"))
               ":"
               (* "/")
-              (+ (not (any blank "<>\"%?,@/")))
-              (opt "/" (* (not (any blank "<>\"%?,:;"))))))
+              (+ (not (in blank "<>\"%?,@/")))
+              (opt "/" (* (not (in blank "<>\"%?,:;"))))))
          string-end)
         address)
        (equal (string-trim-left value "mailto:") address)))))
@@ -1569,12 +1588,12 @@ it and keep the time."
           (rx
            ":" (group (= 4 digit)) (group (= 2 digit)) (group (= 2 digit))
            (opt
-            (any "Tt")
-            (or (seq (any "01") digit) (seq "2" (any "0-3")))
-            (any "0-5")
+            (in "Tt")
+            (or (seq (in "01") digit) (seq "2" (in "0-3")))
+            (in "0-5")
             digit
             ;; A leap second is valid.
-            (or (seq (any "0-5") digit) "60")
+            (or (seq (in "0-5") digit) "60")
             (opt "Z"))
            string-end)
           line)
@@ -1855,7 +1874,7 @@ CAL, or nil if it has no event with a DTSTART."
    (group
     "P"
     ;; Emacs 31 adds a duration day by day, so a huge one would hang it.
-    (or (seq (** 1 5 digit) (any "DW"))
+    (or (seq (** 1 5 digit) (in "DW"))
         (seq
          (opt (** 1 5 digit) "D") "T"
          (or (seq

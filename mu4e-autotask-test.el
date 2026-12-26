@@ -3926,6 +3926,12 @@ END:VALARM"))
        (mu4e-autotask-test--unfolded-reply))
       '(("Test User" . "me@example.com"))))))
 
+(ert-deftest mu4e-autotask-test-icalendar-ast-p-at-compile-time ()
+  "Emacs 31 has all functions of its parser once this package is loaded.
+Otherwise the package would read invitations with the older parser there."
+  (skip-unless (featurep 'icalendar-parser))
+  (should (eq (macroexpand '(mu4e-autotask--icalendar-ast-p)) t)))
+
 (ert-deftest mu4e-autotask-test-icalendar-many-attendees-promptly ()
   "Finding the user among many attendees takes linear time."
   (dolist (own '("" "ATTENDEE;CN=Me:mailto:me@example.com\n"))
