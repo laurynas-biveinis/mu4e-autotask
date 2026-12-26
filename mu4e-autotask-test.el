@@ -1272,6 +1272,24 @@ matches it."
         "Agenda\tnotes\r"
         ":END:")))))
 
+(ert-deftest mu4e-autotask-test-create-org-gcal-event-priority-case ()
+  "A lowercase priority stays literal when reopened with case folding."
+  (mu4e-autotask-test--with-event-file file
+    (cl-letf (((default-value 'case-fold-search) nil))
+      (mu4e-autotask-create-org-gcal-event
+       (cons file "cal@example.com")
+       "[#a] COMMENT Meeting"
+       "<2026-12-11 Fri 13:00-14:00>"))
+    (with-temp-buffer
+      (insert mu4e-autotask-test--posted)
+      (org-mode)
+      (goto-char (point-min))
+      (let* ((case-fold-search t)
+             (heading (org-element-at-point)))
+        (should (equal (org-get-heading t t t t) "[\u200b#a] COMMENT Meeting"))
+        (should-not (org-element-property :priority heading))
+        (should-not (org-element-property :commentedp heading))))))
+
 (ert-deftest mu4e-autotask-test-create-org-gcal-event-checks-long-lines ()
   "Text checks pass a safe line of a million characters, which is posted.
 A pattern that loops over a line before its marker overflows the regexp
@@ -2689,16 +2707,18 @@ rescanning it, which would take time quadratic in the run's length."
     mu4e-autotask-test-icalendar-title-location-blank-run-recorded-promptly
     ()
   "A title and location with a long blank run inside reach org-gcal promptly.
-The interior runs are kept, and trimming each line's ends does not rescan
-them, which would take time quadratic in their length."
+The interior runs are kept.  Neither trimming each line's ends nor escaping
+trailing tags in the title rescans them, which would take time quadratic in
+their length."
   (mu4e-autotask-test--with-rsvp
     (let ((blanks (make-string 80000 ?\s)))
       (mu4e-autotask-test--accept-records-promptly
        (mu4e-autotask-test--transformed-msg
         "SUMMARY:Team meeting\nLOCATION:Room 5"
-        (concat "SUMMARY:Team" blanks "meeting\nLOCATION:Room" blanks "5")))
+        (concat
+         "SUMMARY:Team" blanks "meeting :daily:\nLOCATION:Room" blanks "5")))
       (let ((lines (string-lines mu4e-autotask-test--posted)))
-        (should (member (concat "* Team" blanks "meeting") lines))
+        (should (member (concat "* Team" blanks "meeting :daily:\u200b") lines))
         (should (member (concat ":LOCATION: Room" blanks "5") lines))))))
 
 (ert-deftest mu4e-autotask-test-icalendar-sanitizer-ignores-case-fold ()
@@ -2829,6 +2849,58 @@ A blank location has only line breaks and blanks."
         (should-not (string-match-p "^:calendar-id:" posted))
         (should-not (string-match-p "^:org-gcal:$" posted))))))
 
+(ert-deftest mu4e-autotask-test-icalendar-literal-event-title ()
+  "Record the whole title without setting Org heading metadata."
+  (pcase-dolist (`(,title ,expected)
+                 '(("TODO list review" "\u200bTODO list review")
+                   ("DONE" "\u200bDONE")
+                   ("TODOs for launch" "TODOs for launch")
+                   ("Standup :daily:" "Standup :daily:\u200b")
+                   (":daily:" ":daily:\u200b")
+                   ("Launch party:tada:" "Launch party:tada:\u200b")
+                   ("[#A] Budget" "[\u200b#A] Budget")
+                   ("[#?] COMMENT Planning" "[\u200b#?] COMMENT Planning")
+                   ("Plan [#A] and [#B]" "Plan [\u200b#A] and [\u200b#B]")
+                   ("COMMENT Planning" "\u200bCOMMENT Planning")
+                   ("COMMENT" "\u200bCOMMENT")
+                   ("COMMENTARY night" "COMMENTARY night")
+                   ("NEXT Review :ARCHIVE:"
+                    "\u200bNEXT Review :ARCHIVE\u200b:\u200b")
+                   ("Notes :work:ARCHIVE:team:"
+                    "Notes :work:ARCHIVE\u200b:team:\u200b")
+                   ("Discuss :ARCHIVE: today" "Discuss :ARCHIVE\u200b: today")
+                   ("Next review: daily" "Next review: daily")))
+    (ert-info
+     (title)
+     (mu4e-autotask-test--with-rsvp
+       (let* ((file (mu4e-autotask-test--temp-file ".org"))
+              (mu4e-autotask-icalendar-event-target-function
+               (mu4e-autotask-test--target-for file))
+              posted
+              face
+              heading)
+         (with-temp-file file
+           (insert "#+TODO: TODO NEXT | DONE\n"))
+         (cl-letf (((symbol-function 'mu4e-autotask-test--record-post)
+                    (lambda ()
+                      (org-back-to-heading t)
+                      (font-lock-ensure)
+                      (setq
+                       face (get-text-property (+ (point) 2) 'face)
+                       heading (org-element-at-point)
+                       posted
+                       (org-get-heading
+                        'no-tags 'no-todo 'no-priority 'no-comment)))))
+           (mu4e-autotask-test--dispatch-rsvp
+            (mu4e-autotask-test--transformed-msg
+             "SUMMARY:Team meeting" (concat "SUMMARY:" title))
+            #'mu4e-autotask-test--choose-accept
+            #'mu4e-autotask-test--send-running-hooks))
+         (should-not (memq 'org-archived (ensure-list face)))
+         (should (equal posted expected))
+         (dolist (key '(:todo-keyword :priority :commentedp :tags))
+           (should-not (org-element-property key heading))))))))
+
 (ert-deftest mu4e-autotask-test-icalendar-multiline-summary-collapsed ()
   "A multi-line event summary lands in the org heading on one line.
 Its lines are trimmed of blanks and joined with \", \", empty ones dropped."
@@ -2855,6 +2927,10 @@ titled (no title)."
     (pcase-dolist (`(,subject . ,title)
                    '(("Meeting" . "Meeting")
                      (" Meeting " . "Meeting")
+                     ("TODO Review :daily:" . "\u200bTODO Review :daily:\u200b")
+                     ;; Emacs 31 drops the text up to a tab in SUMMARY.
+                     ("Standup\t:daily:" . "Standup\t:daily:\u200b")
+                     ("COMMENT\tPlanning" . "\u200bCOMMENT\tPlanning")
                      ("\tMeeting\t" . "Meeting")
                      ("\nTeam meeting \n \n Room 9\n" . "Team meeting, Room 9")
                      ("" . "(no title)")

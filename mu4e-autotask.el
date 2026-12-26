@@ -65,6 +65,7 @@
 ;; New in Emacs 31, whose iCalendar parser loads it only when first used.
 (require 'icalendar-recur nil t)
 (require 'gnus-art)
+(require 'org)
 (require 'org-element)
 (require 'mm-decode)
 (require 'mm-archive)
@@ -959,6 +960,32 @@ Return nil if TEXT is nil or all its lines are empty."
                       (split-string text "[\r\n]+" t))))))
     (mapconcat #'identity lines ", ")))
 
+(defun mu4e-autotask--insert-event-heading (title)
+  "Insert TITLE as a top-level heading, escaping Org syntax."
+  (insert "* ")
+  (let ((start (point))
+        (case-fold-search nil))
+    (insert title)
+    (save-excursion
+      (goto-char start)
+      (when (or (looking-at-p (rx "COMMENT" (or (in " \t") eol)))
+                (and org-todo-regexp
+                     (looking-at-p (rx (regexp org-todo-regexp) (or " " eol)))))
+        (insert "\u200b"))
+      ;; Org dims the whole heading for :ARCHIVE: even outside tags.  Org
+      ;; versions differ in which cookies they read as priorities and where,
+      ;; but all cookies start with "[#".
+      (dolist (token (list (concat ":" org-archive-tag ":") "[#"))
+        (goto-char start)
+        (while (search-forward token nil t)
+          (backward-char)
+          (insert "\u200b")))))
+  ;; Org versions differ in what may precede trailing tags, but all tags end
+  ;; in a colon.
+  (when (eq (char-before) ?:)
+    (insert "\u200b"))
+  (insert "\n"))
+
 (defun mu4e-autotask--sanitize-drawer-line (line)
   "Return LINE made safe for an org-gcal drawer, or nil to drop it.
 Drop a line that would close the drawer early; escape a column-zero heading
@@ -1177,9 +1204,10 @@ posting the event org-gcal rewrites the description from Google's copy converted
 from HTML to plain text, which can form unsafe text, such as \":END:\" from
 \":<b>END</b>:\", \"Local Variables:\" from \"Local&nbsp;Variables:\", or a
 diary sexp from \"%<b>%</b>(\", which Org's agenda can evaluate.  org-gcal posts
-a line-initial ✱ in DESCRIPTION as *.  TITLE becomes an Org heading, so org-gcal
-leaves a leading TODO keyword, priority cookie or COMMENT, and trailing tags,
-out of the posted title.
+a line-initial ✱ in DESCRIPTION as *.  In TITLE, zero-width spaces (U+200B)
+escape text that Org can read as heading syntax: a leading TODO keyword or
+COMMENT, any \"[#\", which can start a priority, any :ARCHIVE: and a final colon,
+which can end tags.  Both the Org heading and the posted title include them.
 
 Append the entry to ORG-FILE's buffer and leave it unsaved, as org-gcal leaves
 its own edits to the entry: saving it would also save the user's unrelated edits
@@ -1245,10 +1273,8 @@ write."
          (goto-char (point-max))
          (unless (bolp)
            (insert "\n"))
+         (mu4e-autotask--insert-event-heading joined-title)
          (insert
-          "* "
-          joined-title
-          "\n"
           ":PROPERTIES:\n"
           ":"
           org-gcal-calendar-id-property

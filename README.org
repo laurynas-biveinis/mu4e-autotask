@@ -222,6 +222,13 @@ Acting on the message:
   while an Org capture into ORG-FILE is in progress.  See its docstring for the
   exact rules.  Call it after any confirmation your action requires.
 
+  If Org would read part of TITLE as a TODO keyword, a priority, =COMMENT=
+  or tags, the helper inserts zero-width spaces (U+200B) to keep it in the
+  title.  For example, =TODO list review= stays an event without becoming
+  a task.  The helper also escapes =:ARCHIVE:= anywhere in the title because
+  Org would dim the heading.  The invisible characters go to Google Calendar
+  too.
+
 ** Example action functions
 
 An action function takes the mu4e message and runs in the message view, so the

@@ -71,6 +71,12 @@ mu4e-autotask NEWS -- history of user-visible changes
 
 ** Bug Fixes
 
+*** Recorded event titles keep text that looks like Org heading syntax
+    A TODO keyword, priority, COMMENT or tags in a title could change
+    how the event appeared in the agenda and disappear from the title
+    sent to Google Calendar.  The entry and the posted title now use
+    zero-width spaces to keep that text literal.
+
 *** RSVPs reach the organizer with a nil default `case-fold-search'
     On Emacs 29 and 30, an RSVP was then addressed to
     "mailto:ADDRESS" if the invitation had "mailto:" in lowercase.
