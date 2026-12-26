@@ -33,6 +33,12 @@ mu4e-autotask NEWS -- history of user-visible changes
     target.  Before, an event in such a time zone was recorded at a
     wrong time.
 
+*** Invitations labelled iso-8859-1 are read as windows-1252
+    `mm-charset-override-alist' now applies to invitations, so curly
+    quotes and other windows-1252 punctuation are read correctly.
+    Answering one with bytes that windows-1252 does not define can now
+    signal an error, and no RSVP is sent.  Before, it was sent.
+
 *** `mu4e-autotask-when-body-matches' refuses messages with unsupported parts
     When the pattern does not match the message as stored, a message
     with a part this package does not support, such as an encrypted
@@ -70,6 +76,14 @@ mu4e-autotask NEWS -- history of user-visible changes
     for such a part.
 
 ** Bug Fixes
+
+*** RSVPs work when a line break splits a UTF-8 character
+    On Emacs 31, such an invitation could cause an "Args out of range"
+    error.
+
+*** RSVPs work for UTF-8 labelled as us-ascii or an unknown charset
+    An invitation that declares us-ascii, or an unknown charset such as
+    "utf8", could fail with an error.  It is now read as UTF-8.
 
 *** Recorded event titles keep text that looks like Org heading syntax
     A TODO keyword, priority, COMMENT or tags in a title could change

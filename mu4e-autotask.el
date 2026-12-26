@@ -57,10 +57,7 @@
 (require 'cl-lib)
 (require 'seq)
 ;; gnus-icalendar is a required built-in for the RSVP flow, unlike the
-;; optional third-party org-gcal which is loaded on demand: it is always
-;; present in the supported Emacs, and `gnus-icalendar-with-decoded-handle'
-;; is a macro that needs compile-time availability, so a deferred require
-;; would buy nothing and complicate byte-compilation.
+;; optional third-party org-gcal which is loaded on demand.
 (require 'gnus-icalendar)
 ;; New in Emacs 31, whose iCalendar parser loads it only when first used.
 (require 'icalendar-recur nil t)
@@ -124,8 +121,10 @@ encrypted or opaque-signed S/MIME part, is refused before the prompt without
 being decrypted.  So is one whose start or end is unreadable, whose DURATION is
 not positive or is overlong, which gives the start or end of the event twice,
 which mixes dates with times, or which has a TZID on a date or UTC time.  The
-handler switches to the reply's mu4e context, asking for one before the prompt
-if `mu4e-compose-context-policy' says to.  Hooks run while the reply is composed
+handler rejoins UTF-8 characters split across lines.  On Emacs 31, an invitation
+with bytes it still cannot decode is refused before the prompt.  The handler
+switches to the reply's mu4e context, asking for one before the prompt if
+`mu4e-compose-context-policy' says to.  Hooks run while the reply is composed
 see `mu4e-contexts' as nil; `mu4e-context-current' still returns the reply's
 context in them.  The reply answers as the address it is sent From; when the
 invitation lists you only under other of your addresses, the handler asks about
@@ -642,22 +641,27 @@ result of `mu4e-autotask-text-content' as CONTENT and exclude newlines from
 the URL capture."
   (mu4e-autotask--browse-captured-url regexp content description group t))
 
-(defun mu4e-autotask--part-text (handle)
-  "Return MIME HANDLE's text, decoded from its transfer encoding and charset.
-The charset is the Content-Type one, as remapped by `mm-charset-override-alist',
-or UTF-8 if that charset is absent, us-ascii or unknown."
+(defun mu4e-autotask--part-coding (handle)
+  "Return the coding system to decode the text of MIME HANDLE with.
+It is that of the Content-Type charset, as remapped by
+`mm-charset-override-alist', or UTF-8 if that charset is absent, us-ascii or
+unknown."
   ;; ALLOW-OVERRIDE applies `mm-charset-override-alist', as mu4e's default
-  ;; Gnus view does.
+  ;; Gnus view does to text and HTML.
   (let ((coding
          (mm-charset-to-coding-system
           (mail-content-type-get (mm-handle-type handle) 'charset) nil t t)))
     ;; UTF-8 is a superset of ASCII, so it also decodes a mislabelled us-ascii
-    ;; or unknown-charset part the way mu4e's view shows it.
-    (decode-coding-string
-     (mm-get-part handle)
-     (if (or (null coding) (eq (coding-system-base coding) 'us-ascii))
-         'utf-8
-       coding))))
+    ;; or unknown-charset part the way that view shows text and HTML.
+    (if (or (null coding) (eq (coding-system-base coding) 'us-ascii))
+        'utf-8
+      coding)))
+
+(defun mu4e-autotask--part-text (handle)
+  "Return MIME HANDLE's text, decoded from its transfer encoding and charset.
+Use the coding system of `mu4e-autotask--part-coding'."
+  (decode-coding-string
+   (mm-get-part handle) (mu4e-autotask--part-coding handle)))
 
 (defun mu4e-autotask-browse-html-url-matching
     (regexp &optional description group)
@@ -1345,7 +1349,7 @@ draft attaches the buffer by name and mml reads it only at send time, so a
 shared buffer would let a draft surviving past the flow mail a later
 invitation's reply.  Fold lines longer than 75 octets in the UTF-8 wire
 encoding, per RFC 5545 section 3.1, splitting only between characters.
-REPLY is decoded text: `gnus-icalendar-with-decoded-handle' already applied
+REPLY is decoded text.  `mu4e-autotask--icalendar-insert' already applied
 the part's charset."
   (with-current-buffer (generate-new-buffer " *mu4e-autotask-rsvp*")
     (insert reply)
@@ -1411,31 +1415,64 @@ or missing, as the parsers would then take other lines for the component."
                (fboundp 'icalendar-recur-tz-for))))
     (or (eval check t) check)))
 
+(defun mu4e-autotask--icalendar-insert (handle)
+  "Insert HANDLE's invitation in the empty current buffer and decode it.
+Use the coding system of `mu4e-autotask--part-coding', but rejoin split UTF-8
+characters before decoding, as RFC 5545 section 3.1 requires.  Signal a
+`user-error' on Emacs 31 if any bytes remain undecoded."
+  (let ((coding (mu4e-autotask--part-coding handle))
+        (fold "\r?\n[ \t]"))
+    (mm-insert-part handle)
+    ;; A UTF-8 continuation byte cannot start a character.  Leave other
+    ;; folds for the parser and the user's pre-unfolding hook.
+    (when (eq (coding-system-type coding) 'utf-8)
+      (save-excursion
+        (while (re-search-forward fold nil t)
+          (let ((start (match-beginning 0)))
+            ;; Repeating a group in the regexp would overflow the regexp stack
+            ;; on a long run of folds.
+            (while (looking-at fold)
+              (goto-char (match-end 0)))
+            (when (looking-at-p "[\200-\277]")
+              (delete-region start (point)))))))
+    (decode-coding-region (point-min) (point-max) coding)
+    ;; Emacs 31's `icalendar-unfold-region' computes byte positions before
+    ;; switching to unibyte, which shrinks each raw byte from two bytes to one.
+    (when (and (mu4e-autotask--icalendar-ast-p)
+               (re-search-forward "[\200-\377]" nil t))
+      (user-error "Cannot decode the calendar invitation as %s" coding))))
+
+(defmacro mu4e-autotask--with-invitation (handle &rest body)
+  "Run BODY in a temporary buffer with the decoded invitation from HANDLE."
+  (declare (indent 1) (debug (form body)))
+  `(with-temp-buffer
+     (mu4e-autotask--icalendar-insert ,handle)
+     ,@body))
+
 (defun mu4e-autotask--icalendar-text (handle)
   "Return the unfolded text of HANDLE's invitation without nested components.
 These are alarms and those of RFC 9073, whose properties are not the event's."
-  (gnus-icalendar-with-decoded-handle
-   handle
-   (let ((case-fold-search t)
-         ;; Emacs 31 reads the text as the user's hooks leave it, except that
-         ;; it parses the event without the pre-unfolding one if no line is
-         ;; folded.  Older versions do not run them and may lack the functions
-         ;; that an init file shared with Emacs 31 puts there.
-         (run-hooks-p (mu4e-autotask--icalendar-ast-p)))
-     (when run-hooks-p
-       (run-hooks 'icalendar-pre-unfolding-hook))
-     (let ((text
-            (replace-regexp-in-string "\r?\n[ \t]\\|\r$" "" (buffer-string))))
-       (erase-buffer)
-       (insert text))
-     (when run-hooks-p
-       (run-hooks 'icalendar-pre-parsing-hook))
-     (dolist (name '("VALARM" "VLOCATION" "VRESOURCE" "PARTICIPANT"))
-       (goto-char (point-min))
-       (while-let ((begin (mu4e-autotask--icalendar-next-component name)))
-         (forward-line 1)
-         (delete-region begin (point))))
-     (buffer-string))))
+  (mu4e-autotask--with-invitation handle
+    (let ((case-fold-search t)
+          ;; Emacs 31 reads the text as the user's hooks leave it, except that
+          ;; it parses the event without the pre-unfolding one if no line is
+          ;; folded.  Older versions do not run them and may lack the functions
+          ;; that an init file shared with Emacs 31 puts there.
+          (run-hooks-p (mu4e-autotask--icalendar-ast-p)))
+      (when run-hooks-p
+        (run-hooks 'icalendar-pre-unfolding-hook))
+      (let ((text
+             (replace-regexp-in-string "\r?\n[ \t]\\|\r$" "" (buffer-string))))
+        (erase-buffer)
+        (insert text))
+      (when run-hooks-p
+        (run-hooks 'icalendar-pre-parsing-hook))
+      (dolist (name '("VALARM" "VLOCATION" "VRESOURCE" "PARTICIPANT"))
+        (goto-char (point-min))
+        (while-let ((begin (mu4e-autotask--icalendar-next-component name)))
+          (forward-line 1)
+          (delete-region begin (point))))
+      (buffer-string))))
 
 (defun mu4e-autotask--icalendar-events (handle)
   "Return the text of each event of the invitation in HANDLE.
@@ -1751,28 +1788,27 @@ cannot convert."
                    #'mu4e-autotask--icalendar-zoned-p
                    (mu4e-autotask--icalendar-event-lines handle name)))
                 '("DTSTART" "DTEND"))))
-    (gnus-icalendar-with-decoded-handle
-     handle
-     (let* ((case-fold-search t)
-            (cal (mu4e-autotask--icalendar-parse))
-            (zone-of
-             (if (mu4e-autotask--icalendar-ast-p)
-                 (let ((event
-                        (icalendar-ast-node-first-child-of
-                         'icalendar-vevent cal)))
-                   (lambda (name)
-                     (decoded-time-zone
-                      (if (equal name "DTSTART")
-                          (icalendar-component-dtstart event)
-                        (icalendar-component-dtend event)))))
-               (let ((event (car (icalendar--all-events cal)))
-                     (zones (icalendar--convert-all-timezones cal)))
-                 (lambda (name)
-                   (icalendar--find-time-zone
-                    (icalendar--get-event-property-attributes
-                     event (intern name))
-                    zones))))))
-       (not (seq-every-p zone-of zoned))))))
+    (mu4e-autotask--with-invitation handle
+      (let* ((case-fold-search t)
+             (cal (mu4e-autotask--icalendar-parse))
+             (zone-of
+              (if (mu4e-autotask--icalendar-ast-p)
+                  (let ((event
+                         (icalendar-ast-node-first-child-of
+                          'icalendar-vevent cal)))
+                    (lambda (name)
+                      (decoded-time-zone
+                       (if (equal name "DTSTART")
+                           (icalendar-component-dtstart event)
+                         (icalendar-component-dtend event)))))
+                (let ((event (car (icalendar--all-events cal)))
+                      (zones (icalendar--convert-all-timezones cal)))
+                  (lambda (name)
+                    (icalendar--find-time-zone
+                     (icalendar--get-event-property-attributes
+                      event (intern name))
+                     zones))))))
+        (not (seq-every-p zone-of zoned))))))
 
 (defun mu4e-autotask--icalendar-refuse-time (verb)
   "Signal a `user-error' for an event with an unusable start or end.
@@ -1984,19 +2020,18 @@ attendee's address.  That function itself signals an error or returns a wrong
 end for an all-day event or one without DTEND."
   (pcase-let ((`(,start . ,end) (mu4e-autotask--icalendar-check-times handle)))
     (or
-     (gnus-icalendar-with-decoded-handle
-      handle
-      ;; Gnus on Emacs 29 and 30 strips "MAILTO:" by `case-fold-search'.  Bind
-      ;; it in this buffer, as binding a local value in the draft would not
-      ;; reach it.
-      (when-let* ((case-fold-search t)
-                  (tree (mu4e-autotask--icalendar-parse))
-                  (cal
-                   (if (mu4e-autotask--icalendar-ast-p)
-                       (mu4e-autotask--icalendar-complete-ast tree end)
-                     (mu4e-autotask--icalendar-complete-legacy
-                      tree start end))))
-        (gnus-icalendar-event-from-ical cal ids)))
+     (mu4e-autotask--with-invitation handle
+       ;; Gnus on Emacs 29 and 30 strips "MAILTO:" by `case-fold-search'.  Bind
+       ;; it in this buffer, as binding a local value in the draft would not
+       ;; reach it.
+       (when-let* ((case-fold-search t)
+                   (tree (mu4e-autotask--icalendar-parse))
+                   (cal
+                    (if (mu4e-autotask--icalendar-ast-p)
+                        (mu4e-autotask--icalendar-complete-ast tree end)
+                      (mu4e-autotask--icalendar-complete-legacy
+                       tree start end))))
+         (gnus-icalendar-event-from-ical cal ids)))
      ;; The parser may drop a start that is well-formed as text.
      (and start (mu4e-autotask--icalendar-refuse-time "starts")))))
 
@@ -2128,28 +2163,28 @@ supply an empty one in the decoded copy of HANDLE and strip it from the reply."
           (if (string-blank-p (or (cdr from) ""))
               user-full-name
             (cdr from))))
-    (gnus-icalendar-with-decoded-handle
-     handle (mu4e-autotask--icalendar-prepare-legacy-reply handle)
-     ;; gnus-icalendar matches attendee addresses under `case-fold-search';
-     ;; match them regardless of case, as `mu4e-autotask--icalendar-reply-from'
-     ;; compares them.  Bind it in this buffer, as in
-     ;; `mu4e-autotask--icalendar-event'.
-     (let ((case-fold-search t))
-       (when summary-missing
-         (goto-char (point-min))
-         (re-search-forward "^BEGIN:VEVENT\r?\n")
-         (insert "SUMMARY:\n"))
-       (when-let* ((built
-                    (gnus-icalendar-event-reply-from-buffer
-                     (current-buffer) status ids)))
-         (mu4e-autotask--icalendar-check-uid handle built)
-         (mu4e-autotask--icalendar-check-occurrence handle built)
-         (mu4e-autotask--icalendar-check-answer built status (car from))
-         (if summary-missing
-             ;; Builders render the placeholder as "SUMMARY:" (Emacs 31) or
-             ;; "SUMMARY:<Status>: " (older).
-             (replace-regexp-in-string "^SUMMARY:.*\n" "" built t t)
-           built))))))
+    (mu4e-autotask--with-invitation handle
+      (mu4e-autotask--icalendar-prepare-legacy-reply handle)
+      ;; gnus-icalendar matches attendee addresses under `case-fold-search';
+      ;; match them regardless of case, as `mu4e-autotask--icalendar-reply-from'
+      ;; compares them.  Bind it in this buffer, as in
+      ;; `mu4e-autotask--icalendar-event'.
+      (let ((case-fold-search t))
+        (when summary-missing
+          (goto-char (point-min))
+          (re-search-forward "^BEGIN:VEVENT\r?\n")
+          (insert "SUMMARY:\n"))
+        (when-let* ((built
+                     (gnus-icalendar-event-reply-from-buffer
+                      (current-buffer) status ids)))
+          (mu4e-autotask--icalendar-check-uid handle built)
+          (mu4e-autotask--icalendar-check-occurrence handle built)
+          (mu4e-autotask--icalendar-check-answer built status (car from))
+          (if summary-missing
+              ;; Builders render the placeholder as "SUMMARY:" (Emacs 31) or
+              ;; "SUMMARY:<Status>: " (older).
+              (replace-regexp-in-string "^SUMMARY:.*\n" "" built t t)
+            built))))))
 
 ;; mu4e 1.14 copies the parent's parts of these types into a reply; the RSVP
 ;; binds it to nil so it carries none of the invitation's parts.  Declared

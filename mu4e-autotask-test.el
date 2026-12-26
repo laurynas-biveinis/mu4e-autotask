@@ -733,6 +733,15 @@ around the dispatch, then return the message
   "Assert dispatching MSG under RULES runs the recorder with MSG itself."
   (should (equal (mu4e-autotask-test--dispatch-record msg rules) msg)))
 
+(defun mu4e-autotask-test--quoted-printable-msg (ics &optional charset)
+  "Return a fake REQUEST message with ICS as a quoted-printable part.
+The part declares CHARSET, utf-8 if nil.  The encoding keeps the CRs of ICS,
+which reading the message file removes, and writes its raw bytes as ASCII."
+  (mu4e-autotask-test--raw-invite-msg
+   (concat
+    (mu4e-autotask-test--invite-headers "REQUEST" charset 'quoted-printable)
+    (quoted-printable-encode-string ics))))
+
 (defun mu4e-autotask-test--transformed-msg (regexp rep)
   "Return a fake REQUEST message whose iCalendar REGEXP is replaced by REP."
   (mu4e-autotask-test--invite-msg
@@ -2194,18 +2203,15 @@ Decoding keeps the CRs that a quoted-printable part encodes if its line endings
 are mixed, here by a bare LF at the end."
   (mu4e-autotask-test--with-rsvp
     (mu4e-autotask-test--should-refuse-to-prompt
-     (mu4e-autotask-test--raw-invite-msg
+     (mu4e-autotask-test--quoted-printable-msg
       (concat
-       (mu4e-autotask-test--invite-headers "REQUEST" nil 'quoted-printable)
-       (quoted-printable-encode-string
-        (concat
-         (string-replace
-          "\n" "\r\n"
-          (string-replace
-           "DTSTART:20260611T150000Z\nDTEND:20260611T153000Z"
-           "DTSTART;TZID=Test/Example;VALUE=DATE:20260611"
-           (mu4e-autotask-test--invite-ics "REQUEST")))
-         "\n"))))
+       (string-replace
+        "\n" "\r\n"
+        (string-replace
+         "DTSTART:20260611T150000Z\nDTEND:20260611T153000Z"
+         "DTSTART;TZID=Test/Example;VALUE=DATE:20260611"
+         (mu4e-autotask-test--invite-ics "REQUEST")))
+       "\n"))
      "Calendar event has a time zone on a date or UTC time")))
 
 (ert-deftest mu4e-autotask-test-icalendar-zone-on-date-or-utc-time ()
@@ -2771,6 +2777,81 @@ their length."
       (with-current-buffer (mu4e-autotask-test--reply-buffer)
         (should (string-match-p "PARTSTAT=ACCEPTED" (buffer-string)))))))
 
+(ert-deftest mu4e-autotask-test-icalendar-undecodable-bytes ()
+  "Emacs 31 refuses raw bytes before the prompt, with or without a fold."
+  (skip-unless (featurep 'icalendar-parser))
+  (pcase-dolist (`(,description ,charset ,coding)
+                 '(("Bring\377 notes" "utf-8" "utf-8")
+                   ("Bring\377\n  notes" "utf-8" "utf-8")
+                   ;; The last UTF-8 byte of ” is undefined in windows-1252.
+                   ("Bring “notes”" "iso-8859-1" "windows-1252")))
+    (ert-info
+     (description)
+     (mu4e-autotask-test--with-rsvp
+       (let ((mm-charset-override-alist '((iso-8859-1 . windows-1252)))
+             (mu4e-autotask-icalendar-event-target-function
+              #'mu4e-autotask-test--nil-target))
+         (mu4e-autotask-test--should-refuse-to-prompt
+          (mu4e-autotask-test--request-msg description nil charset)
+          (concat "Cannot decode the calendar invitation as " coding))
+         (should (zerop mu4e-autotask-test--target-calls)))))))
+
+(defun mu4e-autotask-test--should-keep-title (title msg)
+  "Assert that accepting MSG records and answers the event title TITLE."
+  (mu4e-autotask-test--accept-records msg)
+  (should (string-prefix-p (format "* %s\n" title) mu4e-autotask-test--posted))
+  (should
+   (string-match-p
+    (format "^SUMMARY:\\(?:Accepted: \\)?%s$"
+            (regexp-quote title))
+    (mu4e-autotask-test--unfolded-reply))))
+
+(ert-deftest mu4e-autotask-test-icalendar-charset-override ()
+  "Decode the invitation's charset through `mm-charset-override-alist'."
+  (let ((mm-charset-override-alist '((iso-8859-1 . windows-1252))))
+    (mu4e-autotask-test--with-rsvp
+      (mu4e-autotask-test--should-keep-title
+       "It’s"
+       (mu4e-autotask-test--quoted-printable-msg
+        (string-replace
+         "Team meeting" "It\222s" (mu4e-autotask-test--invite-ics "REQUEST"))
+        "iso-8859-1")))))
+
+(ert-deftest mu4e-autotask-test-icalendar-split-utf-8 ()
+  "Folds inside a UTF-8 character leave the event and reply titles intact."
+  (pcase-dolist (`(,label ,folds ,eol ,charset)
+                 '(("LF fold" "\n " "\n" "utf-8")
+                   ("LF folds" "\n \n\t" "\n" "utf-8")
+                   ("CRLF fold" "\n " "\r\n" "utf-8")
+                   ("CRLF folds" "\n \n\t" "\r\n" "utf-8")
+                   ("Unknown charset" "\n " "\n" "utf8")
+                   ("Mislabelled charset" "\n " "\n" "us-ascii")))
+    (ert-info
+     (label)
+     (mu4e-autotask-test--with-rsvp
+       (mu4e-autotask-test--should-keep-title
+        "Re 会 x"
+        (mu4e-autotask-test--quoted-printable-msg
+         (string-replace
+          "\n" eol
+          (string-replace
+           "Team meeting"
+           (concat "Re \344\274" folds "\232 x")
+           (mu4e-autotask-test--invite-ics "REQUEST")))
+         charset))))))
+
+(ert-deftest mu4e-autotask-test-icalendar-many-folds-in-character ()
+  "A long run of folds inside a UTF-8 character is removed.
+A pattern that repeats a group over the run overflows the regexp stack."
+  (mu4e-autotask-test--with-rsvp
+    (mu4e-autotask-test--should-keep-title
+     "Re 会 x"
+     (let ((coding-system-for-write 'utf-8-unix))
+       (mu4e-autotask-test--transformed-msg
+        "Team meeting"
+        (concat
+         "Re \344\274" (string-join (make-list 300000 "\n ")) "\232 x"))))))
+
 (ert-deftest mu4e-autotask-test-icalendar-reply-folded-to-75-octets ()
   "Non-ASCII reply lines are folded to RFC 5545's 75-octet limit.
 The limit is on the encoded wire form, so the fold must count UTF-8 octets,
@@ -2971,12 +3052,9 @@ pre-Emacs 31 parser accepts such an invitation."
   (skip-unless (not (featurep 'icalendar-parser)))
   (mu4e-autotask-test--with-rsvp
     (mu4e-autotask-test--should-reply-without-summary
-     (mu4e-autotask-test--raw-invite-msg
-      (concat
-       (mu4e-autotask-test--invite-headers "REQUEST" nil 'quoted-printable)
-       (quoted-printable-encode-string
-        (mu4e-autotask-test--no-summary-ics
-         '("\n" . "\r\n") '("PRODID:Test\r\n" . "PRODID:Test\n"))))))))
+     (mu4e-autotask-test--quoted-printable-msg
+      (mu4e-autotask-test--no-summary-ics
+       '("\n" . "\r\n") '("PRODID:Test\r\n" . "PRODID:Test\n"))))))
 
 (ert-deftest mu4e-autotask-test-icalendar-crlf-message-answered ()
   "An invitation stored with CRLF line endings is answered."
@@ -3201,10 +3279,12 @@ folding off."
            "Sync\377notes"
            mu4e-autotask-test--no-summary-msg
            "Sync\377notes")
-          ("Invalid UTF-8 in description"
-           ,(decode-coding-string "Bring\377 notes" 'utf-8)
-           mu4e-autotask-test--request-msg
-           "Bring\377 notes")
+          ;; Emacs 31 refuses this before choosing a target.
+          ,@(unless (featurep 'icalendar-parser)
+              `(("Invalid UTF-8 in description"
+                 ,(decode-coding-string "Bring\377 notes" 'utf-8)
+                 mu4e-autotask-test--request-msg
+                 "Bring\377 notes")))
           ("Non-Unicode description"
            ,(decode-coding-string
              "Bring\370\210\200\200\200 notes" 'utf-8-emacs)

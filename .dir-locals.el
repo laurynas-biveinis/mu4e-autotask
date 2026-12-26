@@ -12,6 +12,7 @@
                                                  (mu4e-autotask-test--with-time-zone . 1)
                                                  (mu4e-autotask--with-mime-handle . 1)
                                                  (mu4e-autotask--with-dissected-message . 1)
+                                                 (mu4e-autotask--with-invitation . 1)
                                                  (mu4e-autotask-test--with-confirmed-send . 1)
                                                  (mu4e-autotask-test--with-open-capture . 1)
                                                  (mu4e-autotask-test--with-target-file . 1)
