@@ -972,9 +972,11 @@ Return nil if TEXT is nil or all its lines are empty."
     (insert title)
     (save-excursion
       (goto-char start)
+      ;; Org's agenda skip functions accept any word boundary after a keyword,
+      ;; unlike its headline parser.  In a search view, "'" is a boundary, too.
       (when (or (looking-at-p (rx "COMMENT" (or (in " \t") eol)))
-                (and org-todo-regexp
-                     (looking-at-p (rx (regexp org-todo-regexp) (or " " eol)))))
+                (looking-at-p
+                 (rx (regexp org-todo-regexp) (or (in " '") eol word-end))))
         (insert "\u200b"))
       ;; Org dims the whole heading for :ARCHIVE: even outside tags.  Org
       ;; versions differ in which cookies they read as priorities and where,

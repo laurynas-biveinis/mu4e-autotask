@@ -38,6 +38,7 @@
 (require 'mm-uu)
 (require 'mailcap)
 (require 'qp)
+(require 'org-agenda)
 (require 'org-capture)
 (require 'mu4e-autotask)
 (require 'mu4e-draft)
@@ -2935,6 +2936,11 @@ A blank location has only line breaks and blanks."
   (pcase-dolist (`(,title ,expected)
                  '(("TODO list review" "\u200bTODO list review")
                    ("DONE" "\u200bDONE")
+                   ("DONE: Retro" "\u200bDONE: Retro")
+                   ("NEXT-gen review" "\u200bNEXT-gen review")
+                   ("TODO's for launch" "\u200bTODO's for launch")
+                   ("WAIT? Vendor call" "\u200bWAIT? Vendor call")
+                   ("WAIT?" "\u200bWAIT?")
                    ("TODOs for launch" "TODOs for launch")
                    ("Standup :daily:" "Standup :daily:\u200b")
                    (":daily:" ":daily:\u200b")
@@ -2959,12 +2965,21 @@ A blank location has only line breaks and blanks."
                (mu4e-autotask-test--target-for file))
               posted
               face
+              skips
               heading)
          (with-temp-file file
-           (insert "#+TODO: TODO NEXT | DONE\n"))
+           (insert "#+TODO: TODO NEXT WAIT? | DONE\n"))
          (cl-letf (((symbol-function 'mu4e-autotask-test--record-post)
                     (lambda ()
                       (org-back-to-heading t)
+                      ;; Org's search view skips under its own syntax table.
+                      (setq skips
+                            (mapcar
+                             (lambda (table)
+                               (with-syntax-table table
+                                 (save-excursion
+                                   (org-agenda-skip-entry-if 'todo 'any))))
+                             (list (syntax-table) (org-search-syntax-table))))
                       (font-lock-ensure)
                       (setq
                        face (get-text-property (+ (point) 2) 'face)
@@ -2979,6 +2994,7 @@ A blank location has only line breaks and blanks."
             #'mu4e-autotask-test--send-running-hooks))
          (should-not (memq 'org-archived (ensure-list face)))
          (should (equal posted expected))
+         (should (equal skips '(nil nil)))
          (dolist (key '(:todo-keyword :priority :commentedp :tags))
            (should-not (org-element-property key heading))))))))
 
@@ -3012,6 +3028,7 @@ titled (no title)."
                      ;; Emacs 31 drops the text up to a tab in SUMMARY.
                      ("Standup\t:daily:" . "Standup\t:daily:\u200b")
                      ("COMMENT\tPlanning" . "\u200bCOMMENT\tPlanning")
+                     ("TODO\tReview" . "\u200bTODO\tReview")
                      ("\tMeeting\t" . "Meeting")
                      ("\nTeam meeting \n \n Room 9\n" . "Team meeting, Room 9")
                      ("" . "(no title)")
