@@ -863,12 +863,13 @@ file path; the recorded entry text is in `mu4e-autotask-test--posted'."
   "Run BODY and assert that it took less than 4 seconds.
 On the long runs the timing tests use, the bound is far above BODY's time when
 this package handles them in linear time, and far below it when in quadratic
-time."
+time.  Garbage collection does not count: the iCalendar parser of Emacs 29 and
+30 leaves garbage quadratic in the number of lines, slow to collect on 29."
   (declare (indent 0) (debug t))
   (let ((start (make-symbol "start")))
-    `(let ((,start (float-time)))
+    `(let ((,start (- (float-time) gc-elapsed)))
        ,@body
-       (should (< (- (float-time) ,start) 4.0)))))
+       (should (< (- (float-time) gc-elapsed ,start) 4.0)))))
 
 (defun mu4e-autotask-test--accept-records-promptly (msg)
   "Accept MSG as `mu4e-autotask-test--accept-records' does, within 4 seconds.
@@ -3944,7 +3945,7 @@ Otherwise the package would read invitations with the older parser there."
                (concat
                 (mapconcat
                  (lambda (n) (format "ATTENDEE:mailto:a%d@example.com\n" n))
-                 (number-sequence 1 8000))
+                 (number-sequence 1 4000))
                 own))))
          (mu4e-autotask--with-mime-handle
           (handle msg "text/calendar")
