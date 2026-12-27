@@ -2853,6 +2853,27 @@ their length."
          "Team meeting" "It\222s" (mu4e-autotask-test--invite-ics "REQUEST"))
         "iso-8859-1")))))
 
+(ert-deftest mu4e-autotask-test-icalendar-byte-order-mark ()
+  "Ignore a leading byte order mark but keep U+FEFF in the event title."
+  (let* ((title "Team\uFEFFmeeting")
+         (ics
+          (concat
+           "\uFEFF"
+           (string-replace
+            "Team meeting" title (mu4e-autotask-test--invite-ics "REQUEST")))))
+    (dolist (coding '(utf-8 utf-16le utf-16be))
+      (ert-info
+       ((symbol-name coding))
+       (mu4e-autotask-test--with-rsvp
+         (mu4e-autotask-test--should-keep-title
+          title
+          (mu4e-autotask-test--raw-invite-msg
+           (concat
+            (mu4e-autotask-test--invite-headers "REQUEST"
+                                                (symbol-name coding) 'base64)
+            (base64-encode-string (encode-coding-string ics coding))
+            "\n"))))))))
+
 (ert-deftest mu4e-autotask-test-icalendar-split-utf-8 ()
   "Folds inside a UTF-8 character leave the event and reply titles intact."
   (pcase-dolist (`(,label ,folds ,eol ,charset)

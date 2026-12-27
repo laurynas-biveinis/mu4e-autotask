@@ -1420,8 +1420,9 @@ or missing, as the parsers would then take other lines for the component."
 (defun mu4e-autotask--icalendar-insert (handle)
   "Insert HANDLE's invitation in the empty current buffer and decode it.
 Use the coding system of `mu4e-autotask--part-coding', but rejoin split UTF-8
-characters before decoding, as RFC 5545 section 3.1 requires.  Signal a
-`user-error' on Emacs 31 if any bytes remain undecoded."
+characters before decoding, as RFC 5545 section 3.1 requires.  Drop a leading
+byte order mark.  Signal a `user-error' on Emacs 31 if any bytes remain
+undecoded."
   (let ((coding (mu4e-autotask--part-coding handle))
         (fold "\r?\n[ \t]"))
     (mm-insert-part handle)
@@ -1438,6 +1439,9 @@ characters before decoding, as RFC 5545 section 3.1 requires.  Signal a
             (when (looking-at-p "[\200-\277]")
               (delete-region start (point)))))))
     (decode-coding-region (point-min) (point-max) coding)
+    (goto-char (point-min))
+    (when (eq (char-after) #xFEFF)
+      (delete-char 1))
     ;; Emacs 31's `icalendar-unfold-region' computes byte positions before
     ;; switching to unibyte, which shrinks each raw byte from two bytes to one.
     (when (and (mu4e-autotask--icalendar-ast-p)

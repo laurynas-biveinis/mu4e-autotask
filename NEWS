@@ -77,6 +77,10 @@ mu4e-autotask NEWS -- history of user-visible changes
 
 ** Bug Fixes
 
+*** RSVPs work when the calendar part starts with a byte order mark
+    Emacs could fail to read such an invitation in UTF-8, UTF-16LE
+    or UTF-16BE.
+
 *** RSVPs no longer echo the invitation's comment
     On Emacs 31, the organizer could see the event's COMMENT in
     your reply as a note from you.
