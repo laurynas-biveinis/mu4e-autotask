@@ -24,6 +24,12 @@ jobs:
           - "31.1"
           - "30.1"
           - "29.4"
+        include:
+          # The minimum versions the package declares.  Changing mu4e_version
+          # also requires a new URL and checksum in its extraction step.
+          - os: ubuntu-26.04
+            emacs_version: "29.1"
+            mu4e_version: "1.12.5"
 
     permissions:
       contents: read
@@ -49,6 +55,21 @@ jobs:
         with:
           version: "snapshot"
 
+      # Extract just the Lisp so the pinned job needs no Debian dependencies.
+      - name: Extract mu4e ${{ matrix.mu4e_version }} from Debian Snapshot
+        if: matrix.mu4e_version
+        env:
+          MU4E_VERSION: ${{ matrix.mu4e_version }}
+        run: |
+          cd "$RUNNER_TEMP"
+          curl -fsSL --retry 3 --retry-all-errors --max-time 60 -o mu4e.deb \
+            "https://snapshot.debian.org/archive/debian/20240604T143332Z/pool/main/m/maildir-utils/mu4e_${MU4E_VERSION}-1_all.deb"
+          echo "b161a83b9ce9124cc4a3ab2bed9a291e0b9c329694d5cebf6f1ee6b27df0469a  mu4e.deb" | sha256sum --check
+          dpkg-deb -x mu4e.deb mu4e
+          dir="$RUNNER_TEMP/mu4e/usr/share/emacs/site-lisp/elpa-src/mu4e-$MU4E_VERSION"
+          test -f "$dir/mu4e-message.el"
+          echo "MU4E_LISP_DIR=$dir" >>"$GITHUB_ENV"
+
       # mu4e is not an ELPA package; install mu so its Lisp is available.  The
       # Eask file locates the installed mu4e directory and adds it to load-path.
       # The OS packages ship mu4e .elc byte-compiled for some other Emacs, which
@@ -56,7 +77,7 @@ jobs:
       # .elc so Emacs loads the version-agnostic .el source, and export the
       # located directory as MU4E_LISP_DIR (the Eask file's first candidate).
       - name: Install mu4e (Linux)
-        if: runner.os == 'Linux'
+        if: runner.os == 'Linux' && !matrix.mu4e_version
         run: |
           sudo apt-get update
           sudo apt-get install -y mu4e
@@ -77,6 +98,13 @@ jobs:
           echo "Found mu4e in: $dir"
           find "$dir" -name '*.elc' -delete
           echo "MU4E_LISP_DIR=$dir" >>"$GITHUB_ENV"
+
+      # The tests stub some mu4e functions, and without --strict the compiler
+      # only warns about a missing one.  Newer versions can add unrelated
+      # warnings, so be strict only with the pinned ones.
+      - name: Check for functions the pinned versions lack
+        if: matrix.mu4e_version
+        run: eask compile --strict
 
       - name: Run tests
         env:
