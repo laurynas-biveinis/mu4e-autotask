@@ -65,8 +65,8 @@
                                       brew-prefix))
                "/usr/share/emacs/site-lisp/mu4e"
                "/usr/share/emacs/site-lisp/mu/mu4e"
-               ;; Ubuntu 24.04 (Noble) apt installs mu4e under a
-               ;; version-stamped elpa-src directory.
+               ;; The Debian and Ubuntu mu4e packages install Lisp files
+               ;; in a versioned subdirectory of elpa-src.
                (car (file-expand-wildcards
                      "/usr/share/emacs/site-lisp/elpa-src/mu4e-*")))))
        (mu4e-dir (seq-find #'file-directory-p candidates)))
