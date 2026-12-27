@@ -217,7 +217,7 @@ else
 fi
 
 echo -n "Checking GitHub Actions security with zizmor... "
-if zizmor --offline .github/workflows/*.yml; then
+if zizmor --offline --config .github/linters/zizmor.yaml .github/workflows/*.yml; then
 	echo "OK!"
 else
 	echo "zizmor check failed!"
