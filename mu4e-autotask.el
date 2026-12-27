@@ -2134,6 +2134,16 @@ On Emacs 29 and 30, Gnus copies DURATION and UID even inside one."
       (erase-buffer)
       (insert text))))
 
+(defun mu4e-autotask--icalendar-without-comment (reply)
+  "Return the unfolded iTIP REPLY text without its event's COMMENT.
+Leave time zone comments alone."
+  (with-temp-buffer
+    (insert reply)
+    (goto-char (point-min))
+    (when-let* ((begin (mu4e-autotask--icalendar-next-component "VEVENT")))
+      (flush-lines "^COMMENT[;:]" begin (point)))
+    (buffer-string)))
+
 (defun mu4e-autotask--icalendar-build-reply (handle event status from)
   "Return the iTIP STATUS reply text to the invitation EVENT, or nil.
 HANDLE is the text/calendar MIME handle EVENT was parsed from.  FROM is the
@@ -2143,7 +2153,9 @@ it; the reply answers as that identity.  Signal a `user-error' as
 `mu4e-autotask--icalendar-check-occurrence' and
 `mu4e-autotask--icalendar-check-answer' do.  Emacs 31's reply builder calls
 `string-match' on SUMMARY although it is optional, so when EVENT has none,
-supply an empty one in the decoded copy of HANDLE and strip it from the reply."
+supply an empty one in the decoded copy of HANDLE and strip it from the reply.
+Strip the event's COMMENT, too: Emacs 31's reply builder copies the organizer's
+as the attendee's."
   (let* ((summary-missing (null (gnus-icalendar-event:summary event)))
          ;; Emacs 31 matches an identity against each attendee's address
          ;; without "mailto:" and answers only for the first match, so match all
@@ -2182,11 +2194,12 @@ supply an empty one in the decoded copy of HANDLE and strip it from the reply."
           (mu4e-autotask--icalendar-check-uid handle built)
           (mu4e-autotask--icalendar-check-occurrence handle built)
           (mu4e-autotask--icalendar-check-answer built status (car from))
-          (if summary-missing
-              ;; Builders render the placeholder as "SUMMARY:" (Emacs 31) or
-              ;; "SUMMARY:<Status>: " (older).
-              (replace-regexp-in-string "^SUMMARY:.*\n" "" built t t)
-            built))))))
+          (mu4e-autotask--icalendar-without-comment
+           (if summary-missing
+               ;; Builders render the placeholder as "SUMMARY:" (Emacs 31) or
+               ;; "SUMMARY:<Status>: " (older).
+               (replace-regexp-in-string "^SUMMARY:.*\n" "" built t t)
+             built)))))))
 
 ;; mu4e 1.14 copies the parent's parts of these types into a reply; the RSVP
 ;; binds it to nil so it carries none of the invitation's parts.  Declared

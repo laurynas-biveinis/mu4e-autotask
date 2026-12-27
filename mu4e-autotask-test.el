@@ -1839,6 +1839,24 @@ END:VEVENT")
         (should (string-match-p "METHOD:REPLY" (buffer-string)))
         (should (string-match-p "PARTSTAT=ACCEPTED" (buffer-string)))))))
 
+(ert-deftest mu4e-autotask-test-icalendar-reply-omits-invitation-comment ()
+  "An RSVP must not attribute the organizer's comments to the attendee."
+  (dolist (comment
+           `("COMMENT:Bring notes"
+             "comment:Bring notes"
+             "COM\n MENT;LANGUAGE=en:Bring\n  notes\nCOMMENT:Second"
+             ;; "Bring" comes after the first fold of the reply line.
+             ,(concat "COMMENT:" (make-string 100 ?x) " Bring")))
+    (ert-info
+     (comment)
+     (mu4e-autotask-test--with-rsvp
+       (mu4e-autotask-test--accept-recording-content
+        (mu4e-autotask-test--request-msg (concat "Agenda\n" comment)))
+       (let ((reply (mu4e-autotask-test--unfolded-reply)))
+         (should (string-match-p "PARTSTAT=ACCEPTED" reply))
+         (should-not (string-match-p "^COMMENT[;:]" reply))
+         (should-not (string-search "Bring" reply)))))))
+
 (ert-deftest mu4e-autotask-test-icalendar-accept-records-org-gcal-event ()
   "Accepting with a target function records the event after the send.
 The entry is appended to the target file's buffer."
@@ -1922,6 +1940,23 @@ END:DAYLIGHT
 END:VTIMEZONE
 "
   "Spring and autumn transitions for Test/Example.")
+
+(ert-deftest mu4e-autotask-test-icalendar-reply-keeps-time-zone-comment ()
+  "An RSVP keeps a time zone's COMMENT but drops the event's."
+  (mu4e-autotask-test--with-rsvp
+    (mu4e-autotask-test--accept-recording-content
+     (mu4e-autotask-test--timed-invite
+      "DTSTART;TZID=Test/Example:20260611T160000\nCOMMENT:Meeting note"
+      (string-replace
+       "END:STANDARD"
+       "COMMENT:Winter time\nEND:STANDARD"
+       mu4e-autotask-test--vtimezone)))
+    (should
+     (equal
+      (seq-filter
+       (apply-partially #'string-match-p "^COMMENT[;:]")
+       (string-lines (mu4e-autotask-test--unfolded-reply)))
+      '("COMMENT:Winter time")))))
 
 (ert-deftest mu4e-autotask-test-icalendar-all-day ()
   "An all-day event is recorded with dates only, through the day before DTEND."

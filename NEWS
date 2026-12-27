@@ -77,6 +77,10 @@ mu4e-autotask NEWS -- history of user-visible changes
 
 ** Bug Fixes
 
+*** RSVPs no longer echo the invitation's comment
+    On Emacs 31, the organizer could see the event's COMMENT in
+    your reply as a note from you.
+
 *** RSVPs work when a line break splits a UTF-8 character
     On Emacs 31, such an invitation could cause an "Args out of range"
     error.
