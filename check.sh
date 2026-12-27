@@ -48,6 +48,7 @@ readonly SHELL_FILES=(check.sh)
 # Explicitly list markdown files to lint, excluding uncommitted LLM
 # scratch/memory files.
 readonly MARKDOWN_FILES=(AGENTS.md)
+readonly YAML_FILES=(.github/workflows/*.yml .github/linters/*.yml .github/linters/*.yaml)
 # Test files are excluded from the Eask package file set, so the no-argument
 # eask format/lint commands below do not see them; pass them explicitly.
 readonly ELISP_TEST_FILES=(mu4e-autotask-test.el)
@@ -230,8 +231,8 @@ if ! checkov --framework github_actions --directory .github/workflows --compact 
 	ERRORS=$((ERRORS + 1))
 fi
 
-echo -n "Checking YAML formatting... $(echo .github/workflows/*.yml) "
-if prettier --log-level warn --check .github/workflows/*.yml; then
+echo -n "Checking YAML formatting... ${YAML_FILES[*]} "
+if prettier --log-level warn --check "${YAML_FILES[@]}"; then
 	echo "OK!"
 else
 	echo "prettier check failed!"
