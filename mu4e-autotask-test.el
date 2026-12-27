@@ -4428,8 +4428,11 @@ The view lists no part for that message, so content accessors read the file."
   (declare (indent 1) (debug (form body)))
   (let ((file (make-symbol "file")))
     `(mu4e-autotask-test--with-message-file (,file ,contents)
-       (cl-letf (((symbol-function 'mu4e-message-at-point)
-                  (lambda (&optional _noerror) (list :path ,file))))
+       ;; mu4e 1.12.6 inlines `mu4e-message-at-point', bypassing stubs.
+       (with-temp-buffer
+         (setq major-mode 'mu4e-headers-mode)
+         (insert (propertize "Subject" 'msg (list :path ,file)))
+         (goto-char (point-min))
          (mu4e-autotask-test--with-mime-parts nil
            ,@body)))))
 
