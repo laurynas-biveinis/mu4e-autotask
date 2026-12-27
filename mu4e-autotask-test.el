@@ -1844,7 +1844,7 @@ END:VEVENT")
   (dolist (comment
            `("COMMENT:Bring notes"
              "comment:Bring notes"
-             "COM\n MENT;LANGUAGE=en:Bring\n  notes\nCOMMENT:Second"
+             "COMM\n ENT;LANGUAGE=en:Bring\n  notes\nCOMMENT:Second"
              ;; "Bring" comes after the first fold of the reply line.
              ,(concat "COMMENT:" (make-string 100 ?x) " Bring")))
     (ert-info
