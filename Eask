@@ -36,6 +36,14 @@
 ;; in Emacs 29.1.
 (depends-on "emacs" "29.1")
 
+;; Eask 0.12.9 rebinds `user-emacs-directory' but leaves the user's
+;; quickstart cache in effect, so an installed copy can shadow the checkout.
+;; Some commands load this file before the rebinding, so derive the workspace
+;; path from this file's location instead.
+(setq package-quickstart-file
+      (expand-file-name ".eask/package-quickstart.el"
+                        (file-name-directory load-file-name)))
+
 ;; Without elisp-lint loaded, its unrecognized indent specs would make
 ;; batch Emacs discard all directory locals, including fill-column.
 (when noninteractive
