@@ -8,6 +8,7 @@
 ;; Assisted-by: Claude Code:claude-fable-5
 ;; Assisted-by: Claude Code:claude-opus-5-5
 ;; Assisted-by: Claude Code:claude-opus-5-6
+;; Assisted-by: Codex:gpt-6
 ;; URL: https://github.com/laurynas-biveinis/mu4e-autotask
 
 ;; This file is NOT part of GNU Emacs.
@@ -5672,7 +5673,7 @@ Outside a view, that dissection is not the message's."
     (buffer-string)))
 
 (ert-deftest mu4e-autotask-test-save-part-file ()
-  "`mu4e-autotask-save-part-file' writes the part and returns its path."
+  "`mu4e-autotask-save-part-file' writes plain text as is and returns its path."
   (mu4e-autotask-test--with-cleanup
     (let ((dir (make-temp-file "mu4e-autotask-test" t)))
       (unwind-protect
@@ -5681,7 +5682,8 @@ Outside a view, that dissection is not the message's."
                     ,dir
                     :filename "out.txt"
                     :handle
-                    ,(mu4e-autotask-test--handle "saved content")))
+                    ,(mu4e-autotask-test--handle "saved content"
+                                                 "text/plain" nil "utf-8")))
                  (path (mu4e-autotask-save-part-file part)))
             (should (equal path (mu4e-join-paths dir "out.txt")))
             (should
@@ -5692,25 +5694,74 @@ Outside a view, that dissection is not the message's."
               "saved content")))
         (delete-directory dir t)))))
 
+(defun mu4e-autotask-test--saved-html (bytes charset)
+  "Save HTML BYTES with MIME CHARSET and return the bytes written."
+  (mu4e-autotask-test--with-cleanup
+    (let ((part
+           (mu4e-autotask-test--part (base64-encode-string bytes)
+                                     "text/html"
+                                     'base64
+                                     charset))
+          (dir (make-temp-file "mu4e-autotask-test" t)))
+      (unwind-protect
+          (mu4e-autotask-test--file-bytes
+           (mu4e-autotask-save-part-file
+            (mu4e-autotask-test--attachment part dir "index.html")))
+        (delete-directory dir t)))))
+
+(ert-deftest mu4e-autotask-test-save-part-file-html-charset ()
+  "Tag HTML as UTF-8 only if read as UTF-8 and valid, and keep its bytes."
+  (pcase-dolist (`(,charset ,mm-charset-override-alist ,actual ,expected)
+                 '(("us-ascii" nil utf-8 "utf-8")
+                   ("ascii" nil utf-8 "utf-8")
+                   ("iso-8859-1" ((iso-8859-1 . utf-8)) utf-8 "utf-8")
+                   ("us-ascii" ((us-ascii . utf-8-auto)) utf-8 "utf-8")
+                   ("us-ascii"
+                    ((us-ascii . utf-8-with-signature))
+                    utf-8
+                    "utf-8")
+                   ("utf-7" nil utf-7 "utf-7")
+                   ("x-no-such-charset" nil utf-8 "x-no-such-charset")
+                   ("us-ascii" nil windows-1252 "us-ascii")
+                   ("iso-8859-1"
+                    ((iso-8859-1 . utf-8))
+                    iso-8859-1
+                    "iso-8859-1")))
+    (ert-info
+     ((format "%s labelled %s with overrides %S"
+              actual
+              charset
+              mm-charset-override-alist))
+     (let ((body
+            (encode-coding-string
+             (format "<meta charset=\"%s\"></head><body>café</body></html>"
+                     actual)
+             actual)))
+       (should
+        (equal
+         (mu4e-autotask-test--saved-html (concat "<html><head>" body) charset)
+         (concat
+          "<html><head><meta http-equiv=\"Content-Type\" "
+          (format "content=\"text/html; charset=%s\">\n" expected)
+          body)))))))
+
+(ert-deftest mu4e-autotask-test-save-part-file-html-no-charset ()
+  "Keep HTML's own charset declaration when the MIME part has none."
+  (let ((bytes
+         (encode-coding-string
+          (concat
+           "<html><head><meta charset=\"iso-2022-jp\"></head>"
+           "<body>日本</body></html>")
+          'iso-2022-jp)))
+    (should (equal (mu4e-autotask-test--saved-html bytes nil) bytes))))
+
 (ert-deftest mu4e-autotask-test-save-part-file-utf-16-html ()
   "Saving UTF-16 HTML preserves the byte order mark and adds no ASCII meta tag."
-  (mu4e-autotask-test--with-cleanup
-    (let* ((bytes
-            (encode-coding-string "<html>Hi</html>" 'utf-16le-with-signature))
-           (part
-            (mu4e-autotask-test--part (base64-encode-string bytes)
-                                      "text/html"
-                                      'base64
-                                      "utf-16le"))
-           (dir (make-temp-file "mu4e-autotask-test" t)))
-      (unwind-protect
-          (should
-           (equal
-            (mu4e-autotask-test--file-bytes
-             (mu4e-autotask-save-part-file
-              (mu4e-autotask-test--attachment part dir "index.html")))
-            bytes))
-        (delete-directory dir t)))))
+  (let ((bytes
+         (encode-coding-string "<html>Hi</html>" 'utf-16le-with-signature))
+        (mm-charset-override-alist '((us-ascii . utf-16le))))
+    (should (equal (mu4e-autotask-test--saved-html bytes "utf-16le") bytes))
+    (should (equal (mu4e-autotask-test--saved-html bytes "us-ascii") bytes))))
 
 (ert-deftest mu4e-autotask-test-save-part-file-encoding ()
   "`mu4e-autotask-save-part-file' refuses a part in an unsupported encoding."

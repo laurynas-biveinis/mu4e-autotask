@@ -8,6 +8,7 @@
 ;; Assisted-by: Claude Code:claude-fable-5
 ;; Assisted-by: Claude Code:claude-opus-5-5
 ;; Assisted-by: Claude Code:claude-opus-5-6
+;; Assisted-by: Codex:gpt-6
 ;; Version: 1.1.1
 ;; URL: https://github.com/laurynas-biveinis/mu4e-autotask
 ;; Package-Requires: ((emacs "29.1"))
@@ -639,11 +640,12 @@ result of `mu4e-autotask-text-content' as CONTENT and exclude newlines from
 the URL capture."
   (mu4e-autotask--browse-captured-url regexp content description group t))
 
-(defun mu4e-autotask--part-coding (handle)
+(defun mu4e-autotask--part-coding (handle &optional require-charset)
   "Return the coding system to decode the text of MIME HANDLE with.
 It is that of the Content-Type charset, as remapped by
 `mm-charset-override-alist', or UTF-8 if that charset is absent, us-ascii or
-unknown."
+unknown.  If REQUIRE-CHARSET is non-nil, return nil for an absent or unknown
+charset."
   ;; ALLOW-OVERRIDE applies `mm-charset-override-alist', as mu4e's default
   ;; Gnus view does to text and HTML.
   (let ((coding
@@ -651,9 +653,14 @@ unknown."
           (mail-content-type-get (mm-handle-type handle) 'charset) nil t t)))
     ;; UTF-8 is a superset of ASCII, so it also decodes a mislabelled us-ascii
     ;; or unknown-charset part the way that view shows text and HTML.
-    (if (or (null coding) (eq (coding-system-base coding) 'us-ascii))
-        'utf-8
-      coding)))
+    (cond
+     ((null coding)
+      (unless require-charset
+        'utf-8))
+     ((eq (coding-system-base coding) 'us-ascii)
+      'utf-8)
+     (t
+      coding))))
 
 (defun mu4e-autotask--part-text (handle)
   "Return MIME HANDLE's text, decoded from its transfer encoding and charset.
@@ -784,12 +791,13 @@ part, which does not hold its own content."
 If PATH exists, keep it and write to a numbered variation of it instead, such
 as report(1).pdf for report.pdf.
 
-If HANDLE is a text part whose Content-Type charset, as remapped by
-`mm-charset-override-alist', is UTF-16, save its transfer-decoded bytes
-unchanged.  Otherwise save it as `mm-save-part-to-file' does, which changes
-CR LF to LF in base64 text and may add a charset meta tag to HTML.  Either
-way, mu4e's view has already removed the CRs that base64 or quoted-printable
-does not encode, as `mu4e-autotask-msg-content' describes.
+Save as `mm-save-part-to-file' does, with two exceptions based on the
+Content-Type charset as remapped by `mm-charset-override-alist'.  For UTF-16
+text, preserve the transfer-decoded bytes, skipping CR LF conversion in
+base64 text and meta tag insertion in HTML.  For HTML labelled as us-ascii
+or UTF-8 that is valid UTF-8, use UTF-8 in any charset meta tag added.  In
+all cases, mu4e's view has already removed the CRs that base64 or
+quoted-printable does not encode, as `mu4e-autotask-msg-content' describes.
 
 Signal a `user-error' if HANDLE has a transfer encoding that RFC 2045 does
 not define, as Gnus reads it in mu4e's view, is an attached message with a
@@ -797,18 +805,30 @@ line declaring one, or is a message/external-body part, which does not hold
 its own content."
   (mu4e-autotask--check-encodings handle)
   (mu4e-autotask--check-part-content handle)
-  (let ((unused (mu4e-autotask--unused-path path)))
-    ;; Gnus can drop a byte from UTF-16 when it converts CR LF to LF in
-    ;; base64 text.  Its ASCII meta tag would also corrupt UTF-16 HTML.
+  (let* ((unused (mu4e-autotask--unused-path path))
+         (type (mm-handle-media-type handle))
+         (save-type
+          (when-let* (((string-prefix-p "text/" type))
+                      (coding (mu4e-autotask--part-coding handle t)))
+            (cond
+             ;; CR LF conversion and ASCII meta tags can corrupt UTF-16.
+             ((eq (coding-system-type coding) 'utf-16)
+              '("application/octet-stream"))
+             ;; Browsers read us-ascii as Windows-1252, so relabel only
+             ;; valid UTF-8.  Check the base because even UTF-7 has coding
+             ;; system type utf-8.
+             ((and (equal type "text/html")
+                   (memq
+                    (coding-system-base coding)
+                    '(utf-8 utf-8-auto utf-8-with-signature))
+                   (not
+                    (string-match-p
+                     "[\200-\377]" (mu4e-autotask--part-text handle))))
+              '("text/html" (charset . "utf-8")))))))
     (mm-save-part-to-file
-     (if (and (string-prefix-p "text/" (mm-handle-media-type handle))
-              (eq
-               (coding-system-type (mu4e-autotask--part-coding handle))
-               'utf-16))
+     (if save-type
          (mm-make-handle
-          (mm-handle-buffer handle)
-          '("application/octet-stream")
-          (mm-handle-encoding handle))
+          (mm-handle-buffer handle) save-type (mm-handle-encoding handle))
        handle)
      unused)
     unused))
