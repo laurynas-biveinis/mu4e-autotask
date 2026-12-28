@@ -648,6 +648,15 @@ Counts its calls in `mu4e-autotask-test--target-calls'."
 (defvar org-gcal-drawer-name)
 (defvar org-gcal-calendar-id-property)
 
+(defun mu4e-autotask-test--free-temp-buffer-name ()
+  "Rename the buffer ERT runs the test in, so the package can use its name.
+With \" *temp*\" taken, `with-temp-buffer' adds a random number to it.  Parsing
+an unreadable property on Emacs 31 fails if that makes 9 or 10 characters."
+  ;; https://github.com/laurynas-biveinis/mu4e-autotask/issues/87
+  (when-let* ((buffer (get-buffer " *temp*")))
+    (with-current-buffer buffer
+      (rename-buffer " *mu4e-autotask-test-ert*" t))))
+
 (defmacro mu4e-autotask-test--with-rsvp (&rest body)
   "Run BODY with the invariant RSVP mocks installed, then clean up.
 Installs `mu4e-autotask-test--reply-to' for `mu4e-compose-reply-to' and
@@ -660,6 +669,7 @@ to t, `mu4e-autotask-icalendar-event-target-function' to nil, and
 `user-mail-address' to the address the invitations list, so RSVPs are sent
 From it, the variable `user-full-name' non-empty, which the RSVP flow requires,
 and the org-gcal drawer and property names to their org-gcal defaults.
+Calls `mu4e-autotask-test--free-temp-buffer-name'.
 Installs `mu4e-autotask-test--require-without-org-gcal' for `require', so tests
 stub `org-gcal-post-at-point' without an installed org-gcal loading over the
 stub.  On exit kills every draft buffer and any per-RSVP reply buffers, and
@@ -685,6 +695,7 @@ visiting them, unsaved changes discarded."
          (user-full-name "Test User")
          (org-gcal-drawer-name "org-gcal")
          (org-gcal-calendar-id-property "calendar-id"))
+     (mu4e-autotask-test--free-temp-buffer-name)
      (unwind-protect
          (cl-letf (((symbol-function 'mu4e-compose-reply-to)
                     #'mu4e-autotask-test--reply-to)
