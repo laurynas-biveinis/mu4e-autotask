@@ -364,6 +364,10 @@ its top, and ends its line; the attachments follow it.  Hooks that run while it
 is composed, such as =mu4e-compose-pre-hook=, see =mu4e-contexts= as nil, so one
 that switches context signals an error.
 
+In a rule's action, use absolute attachment paths: relative ones are resolved
+against the caller's =default-directory=, which in the message view can be any
+directory.
+
 For action functions that compose a message themselves — a forward or a reply
 rather than a fresh template — use =mu4e-autotask-do-send-email=, the
 confirm-and-send building block that =mu4e-autotask-send-email= is built on.  It

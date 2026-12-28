@@ -953,13 +953,15 @@ message's body, and mml signs or encrypts only what follows the tag."
 (defun mu4e-autotask-send-email (template attachments success-fn)
   "Compose and send mail from TEMPLATE, call SUCCESS-FN once it is sent.
 TEMPLATE is a `mu4e-autotask-email-template'.  ATTACHMENTS is a list of file
-paths to attach.  The template's body goes first in the message body, after any
-<#secure> tag at its top, and ends its line; the attachments follow it.
+paths to attach.  Relative paths use the caller's `default-directory'.
+The template's body goes first in the message body, after any <#secure> tag
+at its top, and ends its line; the attachments follow it.
 `mu4e-contexts' is nil while the message is composed, so a hook run then, such
 as `mu4e-compose-pre-hook' or `mu4e-compose-mode-hook', signals an error if it
 switches context; `mu4e-context-current' still returns the template's context in
 it.  The confirmation, a declined send and SUCCESS-FN, including when it can
 run, work as `mu4e-autotask-do-send-email' describes."
+  (setq attachments (mapcar #'expand-file-name attachments))
   (mu4e-context-switch 'force (mu4e-autotask-email-template-context template))
   (let ((to (mu4e-autotask-email-template-to template)))
     ;; mu4e would switch a new draft to a context that matches its nil

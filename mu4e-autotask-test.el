@@ -6040,7 +6040,9 @@ It leaves an existing file with an attachment's name alone."
 ;;; Sending templated mail
 
 (ert-deftest mu4e-autotask-test-send-email ()
-  "`mu4e-autotask-send-email' threads the template and wires the success fn."
+  "`mu4e-autotask-send-email' threads the template and wires the success fn.
+It resolves a relative attachment path in the caller's directory, not in one
+that the context switch or the draft sets."
   (let* ((tmpl
           (make-mu4e-autotask-email-template
            :context "ctx"
@@ -6051,14 +6053,16 @@ It leaves an existing file with an attachment's name alone."
          (draft-buffer nil)
          (success (lambda () (push 'success events))))
     (cl-letf (((symbol-function 'mu4e-context-switch)
-               (lambda (_force name) (push `(context ,name) events)))
-              ;; Mirror the real `mu4e-compose-new', which leaves a new draft
-              ;; buffer current, so the test pins that the body lands there.
+               (lambda (_force name)
+                 (push `(context ,name) events)
+                 (setq-local default-directory "/context/")))
+              ;; mu4e leaves the draft current in its attachment directory.
               ((symbol-function 'mu4e-compose-new)
                (lambda (to subject)
                  (push `(compose ,to ,subject) events)
                  (setq draft-buffer (generate-new-buffer " *draft*"))
-                 (set-buffer draft-buffer)))
+                 (set-buffer draft-buffer)
+                 (setq-local default-directory "/draft/")))
               ((symbol-function 'message-goto-body)
                (lambda ()
                  (push '(goto-body) events)
@@ -6073,7 +6077,9 @@ It leaves an existing file with an attachment's name alone."
             (let ((ambient-buffer nil))
               (with-temp-buffer
                 (setq ambient-buffer (current-buffer))
-                (mu4e-autotask-send-email tmpl '("/tmp/file.pdf") success)
+                (setq-local default-directory "/caller/")
+                (mu4e-autotask-send-email
+                 tmpl '("invoice.pdf" "/tmp/file.pdf") success)
                 (should (buffer-live-p draft-buffer))
                 (with-current-buffer draft-buffer
                   (should (string-match-p "Body text" (buffer-string))))
@@ -6087,6 +6093,7 @@ It leaves an existing file with an attachment's name alone."
       '((context "ctx")
         (compose "to@x" "Subj")
         (goto-body)
+        (attach "/caller/invoice.pdf")
         (attach "/tmp/file.pdf")
         (send)
         success)))))
