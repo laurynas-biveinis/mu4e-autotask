@@ -1,4 +1,5 @@
 ((emacs-lisp-mode . ((fill-column . 80)
+                     (emacs-lisp-docstring-fill-column . t)
                      (indent-tabs-mode . nil)
                      (sentence-end-double-space . t)
                      (elisp-lint-indent-specs . ((mu4e-autotask-test--with-cleanup . 0)

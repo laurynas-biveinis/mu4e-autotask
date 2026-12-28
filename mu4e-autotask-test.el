@@ -619,9 +619,9 @@ the local time zone.")
 (defun mu4e-autotask-test--dispatch-rsvp (msg choice send &optional confirm)
   "Dispatch MSG through the RSVP flow with the standard stand-ins installed.
 CHOICE stands in for `read-multiple-choice', SEND for `message-send-and-exit'
-and CONFIRM, if non-nil, for `y-or-n-p'.  Without CONFIRM the send
-confirmation is auto-accepted.  `org-gcal-post-at-point' records the entry
-into `mu4e-autotask-test--posted'."
+and CONFIRM, if non-nil, for `y-or-n-p'.  Without CONFIRM the send confirmation
+is auto-accepted.  `org-gcal-post-at-point' records the entry into
+`mu4e-autotask-test--posted'."
   (cl-letf (((symbol-function 'read-multiple-choice) choice)
             ((symbol-function 'y-or-n-p)
              (or confirm #'mu4e-autotask-test--confirm-send))
@@ -660,21 +660,21 @@ an unreadable property on Emacs 31 fails if that makes 9 or 10 characters."
 (defmacro mu4e-autotask-test--with-rsvp (&rest body)
   "Run BODY with the invariant RSVP mocks installed, then clean up.
 Installs `mu4e-autotask-test--reply-to' for `mu4e-compose-reply-to' and
-`mu4e-autotask-test--personal-addresses' for `mu4e-personal-addresses',
-and resets the dispatch-path customizations to their defaults so the RSVP
-flow runs regardless of the ambient session: `mu4e-autotask-rules' and
-`mu4e-autotask-pre-action-hook' to nil, `mu4e-autotask-handle-icalendar'
-to t, `mu4e-autotask-icalendar-event-target-function' to nil, and
-`mu4e-contexts' and `message-alternative-emails' to nil.  Binds the variable
-`user-mail-address' to the address the invitations list, so RSVPs are sent
-From it, the variable `user-full-name' non-empty, which the RSVP flow requires,
-and the org-gcal drawer and property names to their org-gcal defaults.
-Calls `mu4e-autotask-test--free-temp-buffer-name'.
-Installs `mu4e-autotask-test--require-without-org-gcal' for `require', so tests
-stub `org-gcal-post-at-point' without an installed org-gcal loading over the
-stub.  On exit kills every draft buffer and any per-RSVP reply buffers, and
-deletes the files in `mu4e-autotask-test--files' along with any buffers
-visiting them, unsaved changes discarded."
+`mu4e-autotask-test--personal-addresses' for `mu4e-personal-addresses', and
+resets the dispatch-path customizations to their defaults so the RSVP flow runs
+regardless of the ambient session: `mu4e-autotask-rules' and
+`mu4e-autotask-pre-action-hook' to nil, `mu4e-autotask-handle-icalendar' to t,
+`mu4e-autotask-icalendar-event-target-function' to nil, and `mu4e-contexts' and
+`message-alternative-emails' to nil.  Binds the variable `user-mail-address' to
+the address the invitations list, so RSVPs are sent From it, the variable
+`user-full-name' non-empty, which the RSVP flow requires, and the org-gcal
+drawer and property names to their org-gcal defaults.  Calls
+`mu4e-autotask-test--free-temp-buffer-name'.  Installs
+`mu4e-autotask-test--require-without-org-gcal' for `require', so tests stub
+`org-gcal-post-at-point' without an installed org-gcal loading over the stub.
+On exit kills every draft buffer and any per-RSVP reply buffers, and deletes the
+files in `mu4e-autotask-test--files' along with any buffers visiting them,
+unsaved changes discarded."
   (declare (indent 0) (debug t))
   `(let ((mu4e-autotask-test--draft-to nil)
          (mu4e-autotask-test--files nil)
@@ -735,8 +735,8 @@ hiding a binding missing there.  Run inside `mu4e-autotask-test--with-rsvp'."
 (defun mu4e-autotask-test--dispatch-record (msg rules)
   "Dispatch MSG under RULES with the call recorder installed.
 Bind `mu4e-autotask-test--called' to nil and `mu4e-autotask-rules' to RULES
-around the dispatch, then return the message
-`mu4e-autotask-test--record-call' captured, or nil if no action ran."
+around the dispatch, then return the message `mu4e-autotask-test--record-call'
+captured, or nil if no action ran."
   (let ((mu4e-autotask-test--called nil)
         (mu4e-autotask-rules rules))
     (mu4e-autotask-dispatch msg)
