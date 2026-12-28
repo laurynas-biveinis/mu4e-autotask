@@ -150,17 +150,18 @@ Reading the current message:
 - =(mu4e-autotask-for-each-attachment FN)= :: call =FN= with the handle and
   target path of each attachment.  To save them all, use
   =(mu4e-autotask-for-each-attachment #'mu4e-autotask-save-handle-to-file)=.
-  This overwrites existing files.  If attachments share a target path, only
-  the last one remains.
 - =(mu4e-autotask-save-handle-to-file HANDLE PATH)= :: save the attachment
-  to =PATH= and return =PATH=.  Use this in a custom callback to save selected
-  attachments or choose distinct paths for files with the same name.
+  to =PATH= and return the path written.  Use this in a custom callback to save
+  selected attachments.
 - =(mu4e-autotask-open-all-attachments SUFFIX)= :: save and open every
   attachment whose file name ends with =SUFFIX=, using
   =mu4e-autotask-open-file-command= (default ="open"=, the macOS opener).  Each
   opened file is deleted =mu4e-autotask-open-delete-delay= seconds later
   (default 1); raise it if a slow viewer needs longer to read the file.
 - =(mu4e-autotask-download-all-jpgs)= :: save all JPG attachments.
+
+Saving never overwrites an existing file.  If the name is taken, the attachment
+is saved under a numbered one, such as =report(1).pdf=.
 
 The attachment helpers signal a =user-error= for a nonstandard transfer
 encoding such as x-uuencode or an attachment stored outside the message

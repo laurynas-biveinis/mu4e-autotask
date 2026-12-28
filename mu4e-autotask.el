@@ -763,11 +763,26 @@ line declaring one.  Also signal one if an attachment is a message/external-body
 part, which does not hold its own content."
   (seq-find #'mu4e-autotask--pdf-part-p (mu4e-autotask--attachment-parts)))
 
+;; mu4e has `mu4e-uniquify-save-file-name-function' only from 1.12.8 on, and as
+;; of 1.14.4 its default turns a taken LICENSE into LICENSE(1)nil.
+(defun mu4e-autotask--unused-path (path)
+  "Return PATH, or a numbered variation of it if that name is taken."
+  (let ((unused path)
+        (number 0))
+    ;; `file-exists-p' returns nil for a symlink to a missing file.
+    (while (or (file-exists-p unused) (file-symlink-p unused))
+      (cl-incf number)
+      (setq unused
+            (format "%s(%d)%s"
+                    (file-name-sans-extension path)
+                    number
+                    (file-name-extension path t))))
+    unused))
+
 (defun mu4e-autotask-save-handle-to-file (handle path)
-  "Save MIME HANDLE to PATH and return PATH.
-As a callback to `mu4e-autotask-for-each-attachment', this overwrites any
-existing file at PATH, including an earlier attachment.  To keep both, call
-this function with distinct paths from your own callback.
+  "Save MIME HANDLE to PATH and return the path written.
+If PATH exists, keep it and write to a numbered variation of it instead, such
+as report(1).pdf for report.pdf.
 
 If HANDLE is a text part whose Content-Type charset, as remapped by
 `mm-charset-override-alist', is UTF-16, save its transfer-decoded bytes
@@ -782,19 +797,21 @@ line declaring one, or is a message/external-body part, which does not hold
 its own content."
   (mu4e-autotask--check-encodings handle)
   (mu4e-autotask--check-part-content handle)
-  ;; Gnus can drop a byte from UTF-16 when it converts CR LF to LF in
-  ;; base64 text.  Its ASCII meta tag would also corrupt UTF-16 HTML.
-  (mm-save-part-to-file
-   (if (and (string-prefix-p "text/" (mm-handle-media-type handle))
-            (eq
-             (coding-system-type (mu4e-autotask--part-coding handle)) 'utf-16))
-       (mm-make-handle
-        (mm-handle-buffer handle)
-        '("application/octet-stream")
-        (mm-handle-encoding handle))
-     handle)
-   path)
-  path)
+  (let ((unused (mu4e-autotask--unused-path path)))
+    ;; Gnus can drop a byte from UTF-16 when it converts CR LF to LF in
+    ;; base64 text.  Its ASCII meta tag would also corrupt UTF-16 HTML.
+    (mm-save-part-to-file
+     (if (and (string-prefix-p "text/" (mm-handle-media-type handle))
+              (eq
+               (coding-system-type (mu4e-autotask--part-coding handle))
+               'utf-16))
+         (mm-make-handle
+          (mm-handle-buffer handle)
+          '("application/octet-stream")
+          (mm-handle-encoding handle))
+       handle)
+     unused)
+    unused))
 
 (defun mu4e-autotask--part-path (part)
   "Return the target path of mu4e message PART."
@@ -839,12 +856,12 @@ Signal a `user-error' as `mu4e-autotask-for-each-attachment' does."
   (mu4e-autotask-for-each-attachment
    (lambda (handle path)
      (when (string-suffix-p suffix path t)
-       (mu4e-autotask-save-handle-to-file handle path)
-       (mu4e-autotask--open-file path)
-       ;; Delay deletion so the async opener can read the file first; if the
-       ;; tunable delay still races, replace it with lsof polling.
-       (mu4e-autotask--delete-file-after-delay
-        path mu4e-autotask-open-delete-delay)))))
+       (let ((file (mu4e-autotask-save-handle-to-file handle path)))
+         (mu4e-autotask--open-file file)
+         ;; Delay deletion so the async opener can read the file first; if the
+         ;; tunable delay still races, replace it with lsof polling.
+         (mu4e-autotask--delete-file-after-delay
+          file mu4e-autotask-open-delete-delay))))))
 
 (defun mu4e-autotask--save-part-if-jpg (handle path)
   "Save attachment HANDLE to PATH when PATH names a .jpg file."

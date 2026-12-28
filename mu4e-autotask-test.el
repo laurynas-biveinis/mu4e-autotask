@@ -5805,7 +5805,44 @@ so the whole message is refused before any attachment is visited."
                 (with-temp-buffer
                   (insert-file-contents path)
                   (buffer-string))
-                "a,b,c"))))
+                "a,b,c")))
+            (should
+             (equal
+              (mu4e-autotask-save-csv-part)
+              (mu4e-join-paths dir "data(1).csv"))))
+        (delete-directory dir t)))))
+
+(ert-deftest mu4e-autotask-test-save-handle-to-file-no-extension ()
+  "`mu4e-autotask-save-handle-to-file' can number a name without an extension."
+  (mu4e-autotask-test--with-cleanup
+    (let* ((handle (mu4e-autotask-test--handle "text"))
+           (dir (make-temp-file "mu4e-autotask-test" t))
+           (path (expand-file-name "LICENSE" dir)))
+      (unwind-protect
+          (should
+           (equal
+            (list
+             (mu4e-autotask-save-handle-to-file handle path)
+             (mu4e-autotask-save-handle-to-file handle path))
+            (list path (expand-file-name "LICENSE(1)" dir))))
+        (delete-directory dir t)))))
+
+(ert-deftest mu4e-autotask-test-save-handle-to-file-dangling-symlink ()
+  "`mu4e-autotask-save-handle-to-file' keeps a symlink to a missing file."
+  (mu4e-autotask-test--with-cleanup
+    (let* ((dir (make-temp-file "mu4e-autotask-test" t))
+           (link (expand-file-name "a.pdf" dir))
+           (target (expand-file-name "target.pdf" dir)))
+      (unwind-protect
+          (progn
+            (make-symbolic-link target link)
+            (should
+             (equal
+              (mu4e-autotask-save-handle-to-file
+               (mu4e-autotask-test--handle "text") link)
+              (expand-file-name "a(1).pdf" dir)))
+            (should (equal (file-symlink-p link) target))
+            (should-not (file-exists-p target)))
         (delete-directory dir t)))))
 
 (ert-deftest mu4e-autotask-test-for-each-attachment ()
@@ -5857,6 +5894,44 @@ U+0D0A in UTF-16BE looks like CR LF to Gnus."
                   bytes)))
             (delete-directory dir t)))))))
 
+(ert-deftest mu4e-autotask-test-attachment-savers-keep-existing-files ()
+  "Saving keeps an existing file and every same-named attachment."
+  (mu4e-autotask-test--with-cleanup
+    (dolist (call
+             (list
+              (lambda ()
+                (mu4e-autotask-for-each-attachment
+                 #'mu4e-autotask-save-handle-to-file))
+              #'mu4e-autotask-download-all-jpgs))
+      (let ((dir (make-temp-file "mu4e-autotask-test" t)))
+        (unwind-protect
+            (progn
+              (write-region "mine" nil (expand-file-name "a.jpg" dir)
+                            nil
+                            'silent)
+              (mu4e-autotask-test--with-mime-parts
+                  (mapcar
+                   (lambda (content)
+                     (mu4e-autotask-test--attachment
+                      (mu4e-autotask-test--part content "image/jpeg")
+                      dir
+                      "a.jpg"))
+                   '("one" "two"))
+                (funcall call))
+              (should
+               (equal
+                (mapcar
+                 (lambda (name)
+                   (cons
+                    name
+                    (mu4e-autotask-test--file-bytes
+                     (expand-file-name name dir))))
+                 (directory-files dir nil "jpg"))
+                '(("a(1).jpg" . "one")
+                  ("a(2).jpg" . "two")
+                  ("a.jpg" . "mine")))))
+          (delete-directory dir t))))))
+
 (ert-deftest mu4e-autotask-test-for-each-attachment-skips-body-parts ()
   "`mu4e-autotask-for-each-attachment' skips non-attachment body parts.
 mu4e marks inline body parts with a nil `:attachment-like' and invents a
@@ -5905,59 +5980,62 @@ part has a transfer encoding that RFC 2045 does not define."
         mu4e-autotask-test--unsupported-encoding-error)))))
 
 (ert-deftest mu4e-autotask-test-open-all-attachments ()
-  "`mu4e-autotask-open-all-attachments' saves, opens, deletes matching parts."
+  "`mu4e-autotask-open-all-attachments' saves, opens, deletes matching parts.
+It leaves an existing file with an attachment's name alone."
   (mu4e-autotask-test--with-cleanup
-    (let ((mu4e-autotask-test--saved nil)
-          (opened nil)
-          (deleted nil)
-          (hp (mu4e-autotask-test--handle "pdf"))
-          (ht (mu4e-autotask-test--handle "text")))
-      (mu4e-autotask-test--with-mime-parts `((:target-dir
-                                              "/tmp"
-                                              :filename "a.pdf"
-                                              :handle ,hp
-                                              :attachment-like t)
-                                             (:target-dir
-                                              "/tmp"
-                                              :filename "b.txt"
-                                              :handle ,ht
-                                              :attachment-like t))
-        (cl-letf (((symbol-function 'mm-save-part-to-file)
-                   #'mu4e-autotask-test--record-save)
-                  ((symbol-function 'mu4e-autotask--open-file)
-                   (lambda (path) (push path opened)))
-                  ((symbol-function 'mu4e-autotask--delete-file-after-delay)
-                   (lambda (path _delay) (push path deleted))))
-          (mu4e-autotask-open-all-attachments ".pdf")))
-      (should
-       (equal
-        mu4e-autotask-test--saved `((,hp . ,(mu4e-join-paths "/tmp" "a.pdf")))))
-      (should (equal opened (list (mu4e-join-paths "/tmp" "a.pdf"))))
-      (should (equal deleted (list (mu4e-join-paths "/tmp" "a.pdf")))))))
+    (let* ((mu4e-autotask-test--saved nil)
+           (opened nil)
+           (deleted nil)
+           (hp (mu4e-autotask-test--handle "pdf"))
+           (ht (mu4e-autotask-test--handle "text"))
+           (dir (make-temp-file "mu4e-autotask-test" t))
+           (copy (mu4e-join-paths dir "a(1).pdf")))
+      (unwind-protect
+          (progn
+            (write-region "mine" nil (expand-file-name "a.pdf" dir) nil 'silent)
+            (mu4e-autotask-test--with-mime-parts `((:target-dir
+                                                    ,dir
+                                                    :filename "a.pdf"
+                                                    :handle ,hp
+                                                    :attachment-like t)
+                                                   (:target-dir
+                                                    ,dir
+                                                    :filename "b.txt"
+                                                    :handle ,ht
+                                                    :attachment-like t))
+              (cl-letf (((symbol-function 'mm-save-part-to-file)
+                         #'mu4e-autotask-test--record-save)
+                        ((symbol-function 'mu4e-autotask--open-file)
+                         (lambda (path) (push path opened)))
+                        ((symbol-function
+                          'mu4e-autotask--delete-file-after-delay)
+                         (lambda (path _delay) (push path deleted))))
+                (mu4e-autotask-open-all-attachments ".pdf")))
+            (should (equal mu4e-autotask-test--saved `((,hp . ,copy))))
+            (should (equal opened (list copy)))
+            (should (equal deleted (list copy))))
+        (delete-directory dir t)))))
 
 (ert-deftest mu4e-autotask-test-download-all-jpgs ()
   "`mu4e-autotask-download-all-jpgs' saves only the .jpg attachments."
   (mu4e-autotask-test--with-cleanup
-    (let ((mu4e-autotask-test--saved nil)
-          (hj (mu4e-autotask-test--handle "jpg"))
-          (hp (mu4e-autotask-test--handle "pdf")))
-      (mu4e-autotask-test--with-mime-parts `((:target-dir
-                                              "/tmp"
-                                              :filename "a.jpg"
-                                              :handle ,hj
-                                              :attachment-like t)
-                                             (:target-dir
-                                              "/tmp"
-                                              :filename "b.pdf"
-                                              :handle ,hp
-                                              :attachment-like t))
-        (cl-letf (((symbol-function 'mm-save-part-to-file)
-                   #'mu4e-autotask-test--record-save))
-          (mu4e-autotask-download-all-jpgs)))
-      (should
-       (equal
-        mu4e-autotask-test--saved
-        `((,hj . ,(mu4e-join-paths "/tmp" "a.jpg"))))))))
+    (let ((dir (make-temp-file "mu4e-autotask-test" t)))
+      (unwind-protect
+          (progn
+            (mu4e-autotask-test--with-mime-parts
+                (mapcar
+                 (lambda (name)
+                   (mu4e-autotask-test--attachment
+                    (mu4e-autotask-test--part "content") dir name))
+                 '("a.jpg" "b.pdf"))
+              (mu4e-autotask-download-all-jpgs))
+            (should
+             (equal
+              (directory-files dir
+                               nil
+                               directory-files-no-dot-files-regexp)
+              '("a.jpg"))))
+        (delete-directory dir t)))))
 
 ;;; Sending templated mail
 
