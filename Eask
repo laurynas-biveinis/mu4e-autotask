@@ -44,6 +44,19 @@
       (expand-file-name ".eask/package-quickstart.el"
                         (file-name-directory load-file-name)))
 
+;; Most Eask 0.12.9 commands unbind `user-init-file' before Emacs exits.  Org
+;; takes that for "emacs -Q" and deletes its cache directory, by default the
+;; user's.  Give each process a temporary one, as Org does under "emacs -Q".
+(let ((dir (make-temp-file "org-persist-" t)))
+  (setq org-persist-directory dir)
+  ;; Not every command makes Org delete it.  Run after Org's own exit hooks,
+  ;; which write to it.
+  (add-hook 'kill-emacs-hook
+            (lambda ()
+              (when (file-exists-p dir)
+                (delete-directory dir t)))
+            90))
+
 ;; Without elisp-lint loaded, its unrecognized indent specs would make
 ;; batch Emacs discard all directory locals, including fill-column.
 (when noninteractive
