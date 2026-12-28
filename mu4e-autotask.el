@@ -317,12 +317,10 @@ such as the non-root parts of a multipart/related."
         (mapcar (lambda (part) (plist-get part :handle)) parts))))
     parts))
 
-(defun mu4e-autotask--check-part-content (part)
-  "Signal a `user-error' if mu4e MIME PART does not hold its own content.
+(defun mu4e-autotask--check-part-content (handle)
+  "Signal a `user-error' if MIME HANDLE does not hold its own content.
 Such a part is a message/external-body one, which only refers to its content."
-  (when (equal
-         (mm-handle-media-type (plist-get part :handle))
-         "message/external-body")
+  (when (equal (mm-handle-media-type handle) "message/external-body")
     (user-error "Unsupported Content-Type: message/external-body")))
 
 (defun mu4e-autotask--attachment-parts ()
@@ -336,8 +334,8 @@ content, as `mu4e-autotask--check-part-content' defines."
   (let ((parts
          (seq-filter
           #'mu4e-autotask--attachment-like-p (mu4e-autotask--view-mime-parts))))
-    (mapc #'mu4e-autotask--check-part-content parts)
-    parts))
+    (dolist (part parts parts)
+      (mu4e-autotask--check-part-content (plist-get part :handle)))))
 
 (defun mu4e-autotask-raw-message (msg)
   "Return the raw contents of mu4e message MSG as a unibyte string.
@@ -765,19 +763,48 @@ line declaring one.  Also signal one if an attachment is a message/external-body
 part, which does not hold its own content."
   (seq-find #'mu4e-autotask--pdf-part-p (mu4e-autotask--attachment-parts)))
 
+(defun mu4e-autotask-save-handle-to-file (handle path)
+  "Save MIME HANDLE to PATH and return PATH.
+As a callback to `mu4e-autotask-for-each-attachment', this overwrites any
+existing file at PATH, including an earlier attachment.  To keep both, call
+this function with distinct paths from your own callback.
+
+If HANDLE is a text part whose Content-Type charset, as remapped by
+`mm-charset-override-alist', is UTF-16, save its transfer-decoded bytes
+unchanged.  Otherwise save it as `mm-save-part-to-file' does, which changes
+CR LF to LF in base64 text and may add a charset meta tag to HTML.  Either
+way, mu4e's view has already removed the CRs that base64 or quoted-printable
+does not encode, as `mu4e-autotask-msg-content' describes.
+
+Signal a `user-error' if HANDLE has a transfer encoding that RFC 2045 does
+not define, as Gnus reads it in mu4e's view, is an attached message with a
+line declaring one, or is a message/external-body part, which does not hold
+its own content."
+  (mu4e-autotask--check-encodings handle)
+  (mu4e-autotask--check-part-content handle)
+  ;; Gnus can drop a byte from UTF-16 when it converts CR LF to LF in
+  ;; base64 text.  Its ASCII meta tag would also corrupt UTF-16 HTML.
+  (mm-save-part-to-file
+   (if (and (string-prefix-p "text/" (mm-handle-media-type handle))
+            (eq
+             (coding-system-type (mu4e-autotask--part-coding handle)) 'utf-16))
+       (mm-make-handle
+        (mm-handle-buffer handle)
+        '("application/octet-stream")
+        (mm-handle-encoding handle))
+     handle)
+   path)
+  path)
+
+(defun mu4e-autotask--part-path (part)
+  "Return the target path of mu4e message PART."
+  (mu4e-join-paths (plist-get part :target-dir) (plist-get part :filename)))
+
 (defun mu4e-autotask-save-part-file (part)
   "Save mu4e message PART to a file and return its path.
-Signal a `user-error' if PART has a transfer encoding that RFC 2045 does not
-define, as Gnus reads it in mu4e's view, is an attached message with a line
-declaring one, or is a message/external-body part, which does not hold its own
-content."
-  (mu4e-autotask--check-encodings (plist-get part :handle))
-  (mu4e-autotask--check-part-content part)
-  (let ((file-path
-         (mu4e-join-paths
-          (plist-get part :target-dir) (plist-get part :filename))))
-    (mm-save-part-to-file (plist-get part :handle) file-path)
-    file-path))
+Save and signal errors as `mu4e-autotask-save-handle-to-file' does."
+  (mu4e-autotask-save-handle-to-file
+   (plist-get part :handle) (mu4e-autotask--part-path part)))
 
 (defun mu4e-autotask-save-csv-part ()
   "Save the first .csv part of the current message and return its path.
@@ -786,6 +813,7 @@ Signal a `user-error' as `mu4e-autotask-csv-part' does."
 
 (defun mu4e-autotask-for-each-attachment (fn)
   "Call FN with the handle and target path of each attachment of the message.
+Pass `mu4e-autotask-save-handle-to-file' as FN to save all attachments.
 Only attachment parts are visited, not inline body parts.  Signal a
 `user-error' before calling FN if the message has a part in a transfer encoding
 that RFC 2045 does not define, as Gnus reads it in mu4e's view, or an attached
@@ -793,10 +821,7 @@ message with a line declaring one.  Also signal one, before calling FN, if an
 attachment is a message/external-body part, which does not hold its own
 content."
   (dolist (part (mu4e-autotask--attachment-parts))
-    (funcall fn
-             (plist-get part :handle)
-             (mu4e-join-paths
-              (plist-get part :target-dir) (plist-get part :filename)))))
+    (funcall fn (plist-get part :handle) (mu4e-autotask--part-path part))))
 
 (defun mu4e-autotask--open-file (file)
   "Open FILE in its default application.
@@ -814,7 +839,7 @@ Signal a `user-error' as `mu4e-autotask-for-each-attachment' does."
   (mu4e-autotask-for-each-attachment
    (lambda (handle path)
      (when (string-suffix-p suffix path t)
-       (mm-save-part-to-file handle path)
+       (mu4e-autotask-save-handle-to-file handle path)
        (mu4e-autotask--open-file path)
        ;; Delay deletion so the async opener can read the file first; if the
        ;; tunable delay still races, replace it with lsof polling.
@@ -824,7 +849,7 @@ Signal a `user-error' as `mu4e-autotask-for-each-attachment' does."
 (defun mu4e-autotask--save-part-if-jpg (handle path)
   "Save attachment HANDLE to PATH when PATH names a .jpg file."
   (when (string-suffix-p ".jpg" path t)
-    (mm-save-part-to-file handle path)))
+    (mu4e-autotask-save-handle-to-file handle path)))
 
 (defun mu4e-autotask-download-all-jpgs ()
   "Save every .jpg attachment of the current mu4e message.

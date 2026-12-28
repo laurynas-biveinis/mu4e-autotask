@@ -5517,14 +5517,12 @@ merges its dissection with the outer message's."
               (should (eq mu4e-autotask-test--browsed 'unset))
               (should-not reported))))))))
 
-(defun mu4e-autotask-test--attachment (part target-dir)
-  "Return PART listed as the attachment attached.eml, saved to TARGET-DIR."
-  (append
-   (list
-    :target-dir target-dir
-    :filename "attached.eml"
-    :attachment-like t)
-   part))
+(cl-defun
+ mu4e-autotask-test--attachment
+ (part target-dir &optional (filename "attached.eml"))
+ "Return PART as an attachment saved to TARGET-DIR under FILENAME."
+ (append
+  (list :target-dir target-dir :filename filename :attachment-like t) part))
 
 (ert-deftest mu4e-autotask-test-view-helpers-attached-message ()
   "View helpers refuse an attached message declaring an unsupported encoding.
@@ -5666,6 +5664,13 @@ Outside a view, that dissection is not the message's."
           (should-error (funcall finder))
           mu4e-autotask-test--unsupported-encoding-error))))))
 
+(defun mu4e-autotask-test--file-bytes (path)
+  "Return the bytes at PATH without decoding or line ending conversion."
+  (with-temp-buffer
+    (set-buffer-multibyte nil)
+    (insert-file-contents-literally path)
+    (buffer-string)))
+
 (ert-deftest mu4e-autotask-test-save-part-file ()
   "`mu4e-autotask-save-part-file' writes the part and returns its path."
   (mu4e-autotask-test--with-cleanup
@@ -5685,6 +5690,26 @@ Outside a view, that dissection is not the message's."
                 (insert-file-contents path)
                 (buffer-string))
               "saved content")))
+        (delete-directory dir t)))))
+
+(ert-deftest mu4e-autotask-test-save-part-file-utf-16-html ()
+  "Saving UTF-16 HTML preserves the byte order mark and adds no ASCII meta tag."
+  (mu4e-autotask-test--with-cleanup
+    (let* ((bytes
+            (encode-coding-string "<html>Hi</html>" 'utf-16le-with-signature))
+           (part
+            (mu4e-autotask-test--part (base64-encode-string bytes)
+                                      "text/html"
+                                      'base64
+                                      "utf-16le"))
+           (dir (make-temp-file "mu4e-autotask-test" t)))
+      (unwind-protect
+          (should
+           (equal
+            (mu4e-autotask-test--file-bytes
+             (mu4e-autotask-save-part-file
+              (mu4e-autotask-test--attachment part dir "index.html")))
+            bytes))
         (delete-directory dir t)))))
 
 (ert-deftest mu4e-autotask-test-save-part-file-encoding ()
@@ -5799,6 +5824,38 @@ so the whole message is refused before any attachment is visited."
             :attachment-like t)))
         `((,h1 . ,(mu4e-join-paths "/tmp" "a.txt"))
           (,h2 . ,(mu4e-join-paths "/tmp" "b.jpg"))))))))
+
+(ert-deftest mu4e-autotask-test-attachment-savers-utf-16-csv ()
+  "Saving or opening a base64 UTF-16 CSV attachment preserves every byte.
+U+0D0A in UTF-16BE looks like CR LF to Gnus."
+  (mu4e-autotask-test--with-cleanup
+    (let* ((bytes (encode-coding-string "1,\u0d0a\n" 'utf-16be))
+           (part
+            (mu4e-autotask-test--part (base64-encode-string bytes)
+                                      "text/csv"
+                                      'base64
+                                      "utf-16be")))
+      (dolist (call
+               (list
+                (lambda ()
+                  (mu4e-autotask-for-each-attachment
+                   #'mu4e-autotask-save-handle-to-file))
+                (lambda () (mu4e-autotask-open-all-attachments ".csv"))))
+        (let ((dir (make-temp-file "mu4e-autotask-test" t)))
+          (unwind-protect
+              (mu4e-autotask-test--with-mime-parts
+                  (list (mu4e-autotask-test--attachment part dir "data.csv"))
+                (cl-letf (((symbol-function 'mu4e-autotask--open-file) #'ignore)
+                          ((symbol-function
+                            'mu4e-autotask--delete-file-after-delay)
+                           #'ignore))
+                  (funcall call))
+                (should
+                 (equal
+                  (mu4e-autotask-test--file-bytes
+                   (expand-file-name "data.csv" dir))
+                  bytes)))
+            (delete-directory dir t)))))))
 
 (ert-deftest mu4e-autotask-test-for-each-attachment-skips-body-parts ()
   "`mu4e-autotask-for-each-attachment' skips non-attachment body parts.
